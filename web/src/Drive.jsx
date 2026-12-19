@@ -2,10 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, uploadFile, token } from "./api.js";
 import { useTheme } from "./theme.js";
 import FolderShareModal from "./FolderShareModal.jsx";
+import ApiKeysModal from "./ApiKeysModal.jsx";
+import HostCheckModal from "./HostCheckModal.jsx";
 import {
   Crescent, MoonProgress, iconFor, UploadIcon, PlusIcon, SearchIcon,
   DownloadIcon, TrashIcon, EditIcon, XIcon, LogoutIcon, ChevR, ShareIcon,
-  SyncIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon,
+  SyncIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon, KeyIcon, ServerIcon,
 } from "./icons.jsx";
 
 const fmtBytes = (n) => {
@@ -477,6 +479,9 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
           {q && <button className="ghost" onClick={() => setQ("")} aria-label="Clear search"><XIcon /></button>}
         </div>
         <div className="top-actions">
+          <button className="btn" onClick={() => setModal({ type: "api-keys" })} title="Manage API keys for external uploads">
+            <KeyIcon /> API Keys
+          </button>
           <button className="btn" onClick={() => share(cwd)} title="Create or manage drop upload link to receive files">
             <SendIcon /> Upload Link
           </button>
@@ -658,6 +663,11 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
             keep-alive
           </span>
         )}
+        {user?.is_admin && (
+          <button className="ghost" style={{ marginLeft: 8 }} onClick={() => setModal({ type: "host-check" })} title="Check host ffmpeg, RAM, and disk status">
+            <ServerIcon /> Host check
+          </button>
+        )}
         <button className="ghost storage-link" onClick={onStorage}>Storage…</button>
       </footer>
 
@@ -684,7 +694,11 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
         </aside>
       )}
 
-      {modal && modal.type === "folder-share" ? (
+      {modal && modal.type === "api-keys" ? (
+        <ApiKeysModal onClose={() => setModal(null)} />
+      ) : modal && modal.type === "host-check" ? (
+        <HostCheckModal onClose={() => setModal(null)} />
+      ) : modal && modal.type === "folder-share" ? (
         <FolderShareModal folder={modal.node} onOpenDrop={onOpenDrop} onClose={() => setModal(null)} />
       ) : modal && modal.type === "share" ? (
         <ShareModal modal={modal} onClose={() => setModal(null)} />

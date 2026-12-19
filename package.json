@@ -11,6 +11,6 @@
     "build": "npm -w web run build",
     "start": "npm -w server run start",
     "login": "npm -w server run login",
-    "test": "node server/test/sync.test.js && node server/test/auth.test.js && node server/test/telegram_linking.test.js && node server/test/droplink_and_organize.test.js"
+    "test": "node server/test/sync.test.js && node server/test/auth.test.js && node server/test/telegram_linking.test.js && node server/test/droplink_and_organize.test.js && node server/test/api_v1.test.js"
   }
 }

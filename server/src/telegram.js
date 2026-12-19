@@ -715,6 +715,42 @@ export async function sendDocument(filePath, fileName, caption, peer = null) {
   return msg.id;
 }
 
+/** Upload a playable MP4 video into the channel with streaming attributes. Returns the message id. */
+export async function sendStreamableVideo(
+  filePath,
+  fileName,
+  caption,
+  peer = null,
+  { duration = 0, width = 0, height = 0, thumb = null } = {}
+) {
+  let target;
+  if (peer) {
+    assertClient();
+    target = await resolvePeer(peer);
+  } else {
+    assertReady();
+    target = tg.channel;
+  }
+  const attrs = [
+    new Api.DocumentAttributeVideo({
+      duration: Math.max(0, Math.round(duration || 0)),
+      w: Math.max(0, Math.round(width || 0)),
+      h: Math.max(0, Math.round(height || 0)),
+      supportsStreaming: true,
+    }),
+    new Api.DocumentAttributeFilename({ fileName }),
+  ];
+  const msg = await tg.client.sendFile(target, {
+    file: filePath,
+    caption,
+    forceDocument: false,
+    supportsStreaming: true,
+    ...(thumb ? { thumb } : {}),
+    attributes: attrs,
+  });
+  return msg.id;
+}
+
 export async function getMessage(msgId, peer = null) {
   let target;
   if (peer) {
@@ -757,13 +793,15 @@ export async function deleteMessages(ids, peer = null) {
  */
 export async function streamRange(msgId, from, to, write, peer = tg.channel) {
   const m = await getMessage(msgId, peer);
-  const aligned = from - (from % 4096);
-  let skip = from - aligned;
-  let remaining = to - from + 1;
+  const fromBig = BigInt(from);
+  const toBig = BigInt(to);
+  const alignedBig = fromBig - (fromBig % 4096n);
+  let skip = Number(fromBig - alignedBig);
+  let remaining = toBig - fromBig + 1n;
 
   for await (const piece of tg.client.iterDownload({
     file: m.media,
-    offset: bigInt(aligned),
+    offset: bigInt(alignedBig.toString()),
     requestSize: 512 * 1024,
   })) {
     let buf = Buffer.from(piece);
@@ -772,9 +810,9 @@ export async function streamRange(msgId, from, to, write, peer = tg.channel) {
       buf = buf.subarray(skip);
       skip = 0;
     }
-    if (buf.length > remaining) buf = buf.subarray(0, remaining);
-    remaining -= buf.length;
+    if (BigInt(buf.length) > remaining) buf = buf.subarray(0, Number(remaining));
+    remaining -= BigInt(buf.length);
     const keepGoing = await write(buf);
-    if (!keepGoing || remaining <= 0) break; // breaking closes the iterator
+    if (!keepGoing || remaining <= 0n) break; // breaking closes the iterator
   }
 }

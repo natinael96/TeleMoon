@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { nanoid } from "nanoid";
@@ -6,7 +7,10 @@ import mongoose from "mongoose";
 import { cfg } from "./config.js";
 
 fs.mkdirSync(cfg.dataDir, { recursive: true });
-fs.mkdirSync(`${cfg.dataDir}/tmp`, { recursive: true });
+fs.mkdirSync(cfg.tmpDir, { recursive: true });
+fs.mkdirSync(path.join(cfg.tmpDir, "sessions"), { recursive: true });
+fs.mkdirSync(path.join(cfg.tmpDir, "direct"), { recursive: true });
+fs.mkdirSync(path.join(cfg.tmpDir, "jobs"), { recursive: true });
 
 export const now = () => Date.now();
 export const uid = () => nanoid(12);
@@ -22,6 +26,7 @@ const userSchema = new mongoose.Schema({
   pass_hash: { type: String, required: true },
   channel_id: { type: String, default: null },
   telegram_id: { type: String, default: null },
+  is_admin: { type: Boolean, default: false },
   created_at: { type: Number, required: true },
 });
 
@@ -45,6 +50,7 @@ const nodeSchema = new mongoose.Schema({
   client_modified_at: { type: Number, default: null },
   deleted_at: { type: Number, default: null },
   blob_id: { type: String, default: null },
+  hidden: { type: Boolean, default: false },
 });
 nodeSchema.index({ parent_id: 1 });
 
@@ -159,6 +165,110 @@ const shareSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
   file_id: { type: String, required: true },
   created_at: { type: Number, required: true },
+  revoked_at: { type: Number, default: null },
+  created_by_key_id: { type: String, default: null },
+});
+
+const apiKeySchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  user_id: { type: String, required: true, index: true },
+  name: { type: String, required: true },
+  key_prefix: { type: String, required: true },
+  key_last4: { type: String, required: true },
+  key_hash: { type: String, required: true, unique: true },
+  scopes: { type: [String], default: ["upload", "create_share"] },
+  root_folder_id: { type: String, required: true },
+  root_folder_path: { type: String, default: "/" },
+  created_at: { type: Number, required: true },
+  last_used_at: { type: Number, default: null },
+  revoked_at: { type: Number, default: null },
+});
+
+const apiKeyDailyUsageSchema = new mongoose.Schema({
+  key_id: { type: String, required: true },
+  day_utc: { type: String, required: true },
+  bytes_uploaded: { type: Number, default: 0 },
+  updated_at: { type: Number, required: true },
+});
+apiKeyDailyUsageSchema.index({ key_id: 1, day_utc: 1 }, { unique: true });
+
+const apiKeyBlobSchema = new mongoose.Schema({
+  api_key_id: { type: String, required: true },
+  user_id: { type: String, required: true },
+  sha256: { type: String, required: true },
+  size: { type: Number, required: true },
+  blob_id: { type: String, required: true },
+  created_at: { type: Number, required: true },
+});
+apiKeyBlobSchema.index({ user_id: 1, api_key_id: 1, sha256: 1, size: 1 }, { unique: true });
+
+const uploadSessionSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  api_key_id: { type: String, required: true, index: true },
+  user_id: { type: String, required: true, index: true },
+  folder_id: { type: String, required: true },
+  name: { type: String, required: true },
+  size: { type: Number, required: true },
+  mime: { type: String, default: null },
+  part_size: { type: Number, required: true },
+  total_parts: { type: Number, required: true },
+  client_hash: { type: String, default: null },
+  server_sha256: { type: String, default: null },
+  ticket_hash: { type: String, required: true, unique: true },
+  ticket_expires_at: { type: Number, required: true },
+  expires_at: { type: Number, required: true, index: true },
+  status: {
+    type: String,
+    enum: ["active", "finalizing", "completed", "aborted", "expired", "failed"],
+    default: "active",
+    index: true,
+  },
+  sent_chunks: {
+    type: [{ idx: Number, msg_id: Number, size: Number }],
+    default: [],
+  },
+  file_id: { type: String, default: null },
+  share_id: { type: String, default: null },
+  video_job_id: { type: String, default: null },
+  error: { type: String, default: null },
+  created_at: { type: Number, required: true },
+  updated_at: { type: Number, required: true },
+});
+
+const uploadSessionPartSchema = new mongoose.Schema({
+  session_id: { type: String, required: true },
+  idx: { type: Number, required: true },
+  size: { type: Number, required: true },
+  part_hash: { type: String, required: true },
+  uploaded_at: { type: Number, required: true },
+});
+uploadSessionPartSchema.index({ session_id: 1, idx: 1 }, { unique: true });
+
+const videoJobSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  file_id: { type: String, required: true, index: true },
+  user_id: { type: String, required: true },
+  api_key_id: { type: String, default: null },
+  source_size: { type: Number, required: true },
+  status: {
+    type: String,
+    enum: ["queued", "probing", "splitting", "uploading", "done", "failed", "unavailable", "too_large"],
+    default: "queued",
+    index: true,
+  },
+  attempts: { type: Number, default: 0 },
+  max_retries: { type: Number, default: 2 },
+  locked_by: { type: String, default: null },
+  locked_at: { type: Number, default: null },
+  lease_expires_at: { type: Number, default: null },
+  error: { type: String, default: null },
+  probe: { type: mongoose.Schema.Types.Mixed, default: null },
+  poster: { type: mongoose.Schema.Types.Mixed, default: null },
+  parts: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  created_at: { type: Number, required: true },
+  updated_at: { type: Number, required: true },
+  started_at: { type: Number, default: null },
+  completed_at: { type: Number, default: null },
 });
 
 const dropLinkSchema = new mongoose.Schema({
@@ -201,6 +311,12 @@ export const Device = mongoose.model("Device", deviceSchema);
 export const SseTicket = mongoose.model("SseTicket", sseTicketSchema);
 export const IdempotencyKey = mongoose.model("IdempotencyKey", idempotencyKeySchema);
 export const Share = mongoose.model("Share", shareSchema);
+export const ApiKey = mongoose.model("ApiKey", apiKeySchema);
+export const ApiKeyDailyUsage = mongoose.model("ApiKeyDailyUsage", apiKeyDailyUsageSchema);
+export const ApiKeyBlob = mongoose.model("ApiKeyBlob", apiKeyBlobSchema);
+export const UploadSession = mongoose.model("UploadSession", uploadSessionSchema);
+export const UploadSessionPart = mongoose.model("UploadSessionPart", uploadSessionPartSchema);
+export const VideoJob = mongoose.model("VideoJob", videoJobSchema);
 export const DropLink = mongoose.model("DropLink", dropLinkSchema);
 export const TgEntity = mongoose.model("TgEntity", tgEntitySchema);
 export const Counter = mongoose.model("Counter", counterSchema);
@@ -343,6 +459,7 @@ export async function children(parentId, ownerId) {
     parent_id: parentId,
     $or: [{ owner_id: ownerId }, { owner_id: null }],
     deleted_at: null,
+    hidden: { $ne: true },
   })
     .select("id parent_id name type size mime created_at updated_at hash version deleted_at blob_id")
     .sort({ type: -1, name: 1 })
@@ -539,6 +656,7 @@ export async function getSnapshot({ userId, afterNodeId = null, limit = 500 }) {
   const filter = {
     $or: [{ owner_id: userId }, { owner_id: null }],
     deleted_at: null,
+    hidden: { $ne: true },
     id: { $ne: "root" },
   };
 
@@ -636,6 +754,8 @@ export async function createFileNode({
   replaceNodeId = null,
   baseVersion = null,
   blobId = null,
+  skipBlobHashIndex = false,
+  hidden = false,
 }) {
   const t = now();
   let nodeId = replaceNodeId || uid();
@@ -665,9 +785,9 @@ export async function createFileNode({
     await new Blob({
       id: targetBlobId,
       user_id: ownerId || "system",
-      sha256: hash,
+      sha256: skipBlobHashIndex ? null : hash,
       size,
-      verified: Boolean(hash),
+      verified: skipBlobHashIndex ? false : Boolean(hash),
       created_at: t,
     }).save();
 
@@ -745,6 +865,7 @@ export async function createFileNode({
       version,
       client_modified_at: clientModifiedAt,
       blob_id: targetBlobId,
+      hidden: Boolean(hidden),
       created_at: t,
       updated_at: t,
     }).save();
@@ -752,20 +873,22 @@ export async function createFileNode({
 
   const finalNode = await getNode(nodeId);
 
-  const cursor = await appendJournal({
-    userId: ownerId || "system",
-    nodeId,
-    action,
-    parentId: finalNode.parent_id,
-    name: finalNode.name,
-    type: "file",
-    size: finalNode.size,
-    hash: finalNode.hash,
-    version: finalNode.version,
-    clientModifiedAt: finalNode.client_modified_at,
-    deviceId,
-    createdAt: t,
-  });
+  const cursor = hidden
+    ? 0
+    : await appendJournal({
+        userId: ownerId || "system",
+        nodeId,
+        action,
+        parentId: finalNode.parent_id,
+        name: finalNode.name,
+        type: "file",
+        size: finalNode.size,
+        hash: finalNode.hash,
+        version: finalNode.version,
+        clientModifiedAt: finalNode.client_modified_at,
+        deviceId,
+        createdAt: t,
+      });
 
   return { node: finalNode, cursor };
 }
@@ -924,6 +1047,7 @@ export async function getTrash(ownerId) {
   return Node.find({
     $or: [{ owner_id: ownerId }, { owner_id: null }],
     deleted_at: { $ne: null },
+    hidden: { $ne: true },
   })
     .select("id parent_id name type size mime hash version deleted_at updated_at")
     .sort({ deleted_at: -1 })
@@ -989,14 +1113,31 @@ export async function verifyAndConsumeSSETicket(ticket) {
    SHARE LINKS
    ========================================================================== */
 
-export async function createShare(fileId) {
-  const id = uid();
-  await new Share({ id, file_id: fileId, created_at: now() }).save();
+export async function createShare(fileId, { createdByKeyId = null } = {}) {
+  const id = crypto.randomBytes(16).toString("base64url");
+  await new Share({
+    id,
+    file_id: fileId,
+    created_at: now(),
+    revoked_at: null,
+    created_by_key_id: createdByKeyId,
+  }).save();
   return id;
 }
 
 export async function getShare(shareId) {
-  return Share.findOne({ id: shareId }).lean();
+  return Share.findOne({ id: shareId, revoked_at: null }).lean();
+}
+
+export async function revokeShare(shareId, ownerId) {
+  const share = await Share.findOne({ id: shareId, revoked_at: null }).lean();
+  if (!share) return { ok: false, status: 404 };
+  const node = await getNode(share.file_id);
+  if (node?.owner_id && node.owner_id !== ownerId) {
+    return { ok: false, status: 403 };
+  }
+  await Share.updateOne({ id: shareId }, { $set: { revoked_at: now() } });
+  return { ok: true };
 }
 
 /* ==========================================================================

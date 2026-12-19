@@ -24,7 +24,9 @@ import {
   User, Node, Chunk, Upload, UploadPart, Blob, FileVersion,
   SyncJournal, Device, SseTicket, Share, DropLink, TgEntity, Setting,
 } from "./db.js";
-import { sign, auth } from "./auth.js";
+import { sign, auth, isAdminUser } from "./auth.js";
+import { inferMime } from "./api-db.js";
+import { v1 } from "./v1.js";
 import { addSSEClient, emitSyncChange } from "./sync.js";
 import {
   tg, sendDocument, deleteMessages, streamRange, connectByLink, listDialogs, resolvePeer, normalizeChannelRef,
@@ -34,6 +36,7 @@ import {
 } from "./keepalive.js";
 
 export const api = Router();
+api.use(v1);
 const bad = (res, code, error) => res.status(code).json({ error });
 
 async function getUserPeer(userId) {
@@ -128,6 +131,7 @@ api.post("/auth/login", async (req, res) => {
       handle: user.handle,
       channel_id: user.channel_id || null,
       telegram_id: user.telegram_id || null,
+      is_admin: isAdminUser(user),
       created_at: user.created_at,
     },
   });
@@ -149,10 +153,12 @@ api.post("/auth/signup", async (req, res) => {
   }
 
   const tgId = telegramId ? String(telegramId).trim().replace(/^@/, "") : null;
+  const isFirstUser = (await User.countDocuments()) === 0;
   const u = {
     id: uid(),
     handle,
     pass_hash: await bcrypt.hash(password, 10),
+    is_admin: isFirstUser,
     created_at: now(),
     telegram_id: tgId || null,
   };
@@ -165,6 +171,7 @@ api.post("/auth/signup", async (req, res) => {
       handle: u.handle,
       channel_id: null,
       telegram_id: u.telegram_id,
+      is_admin: isAdminUser(u),
       created_at: u.created_at,
     },
     created: true,
@@ -190,15 +197,18 @@ api.post("/auth/enter", async (req, res) => {
         handle,
         channel_id: user.channel_id || null,
         telegram_id: user.telegram_id || null,
+        is_admin: isAdminUser(user),
         created_at: user.created_at,
       },
     });
   }
 
+  const isFirstUser = (await User.countDocuments()) === 0;
   const u = {
     id: uid(),
     handle,
     pass_hash: await bcrypt.hash(password, 10),
+    is_admin: isFirstUser,
     created_at: now(),
     telegram_id: req.body?.telegramId || null,
   };
@@ -210,6 +220,7 @@ api.post("/auth/enter", async (req, res) => {
       handle,
       channel_id: null,
       telegram_id: u.telegram_id,
+      is_admin: isAdminUser(u),
       created_at: u.created_at,
     },
     created: true,
@@ -217,9 +228,9 @@ api.post("/auth/enter", async (req, res) => {
 });
 
 api.get("/auth/me", auth, async (req, res) => {
-  const user = await User.findOne({ id: req.user.id }, { id: 1, handle: 1, channel_id: 1, telegram_id: 1, created_at: 1 }).lean();
+  const user = await User.findOne({ id: req.user.id }, { id: 1, handle: 1, channel_id: 1, telegram_id: 1, is_admin: 1, created_at: 1 }).lean();
   if (!user) return bad(res, 404, "User not found");
-  res.json({ user });
+  res.json({ user: { ...user, is_admin: isAdminUser(user) } });
 });
 
 api.post("/auth/logout", (_req, res) => {
@@ -719,7 +730,7 @@ api.put("/drop/:code/uploads/:id/parts/:idx", verifyDropTicket, async (req, res)
   const totalParts = Math.max(1, Math.ceil(up.size / up.chunk_size));
   if (!(idx >= 0 && idx < totalParts)) return bad(res, 400, "part index out of range");
 
-  const tmp = path.join(cfg.dataDir, "tmp", `${up.id}.${idx}`);
+  const tmp = path.join(cfg.tmpDir, `${up.id}.${idx}`);
   try {
     let received = 0;
     const hasher = crypto.createHash("sha256");
@@ -1021,7 +1032,7 @@ api.put("/uploads/:id/parts/:idx", auth, async (req, res) => {
   const totalParts = Math.max(1, Math.ceil(up.size / up.chunk_size));
   if (!(idx >= 0 && idx < totalParts)) return bad(res, 400, "part index out of range");
 
-  const tmp = path.join(cfg.dataDir, "tmp", `${up.id}.${idx}`);
+  const tmp = path.join(cfg.tmpDir, `${up.id}.${idx}`);
   try {
     let received = 0;
     const hasher = crypto.createHash("sha256");
@@ -1169,23 +1180,36 @@ async function serveNodeContent(req, res, node) {
   let start = 0, end = Math.max(total - 1, 0), status = 200;
   const range = req.headers.range;
   if (range && total > 0) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
     if (m && (m[1] || m[2])) {
-      if (m[1]) { start = Number(m[1]); end = m[2] ? Number(m[2]) : total - 1; }
-      else { start = Math.max(total - Number(m[2]), 0); end = total - 1; }
+      if (m[1]) {
+        start = Number(m[1]);
+        end = m[2] ? Number(m[2]) : total - 1;
+      } else {
+        start = Math.max(total - Number(m[2]), 0);
+        end = total - 1;
+      }
       end = Math.min(end, total - 1);
-      if (start > end || start >= total)
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        start > end ||
+        start >= total
+      ) {
         return res.status(416).set("Content-Range", `bytes */${total}`).end();
+      }
       status = 206;
     }
   }
 
   const safeAscii = (node.name || "download").replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
   const encodedName = encodeURIComponent(node.name || "download");
+  const contentType = inferMime(node.name, node.mime);
 
   res.status(status).set({
     "Accept-Ranges": "bytes",
-    "Content-Type": node.mime || "application/octet-stream",
+    "Content-Type": contentType,
     "Content-Length": String(total === 0 ? 0 : end - start + 1),
     "Content-Disposition":
       `${req.query.dl === "1" ? "attachment" : "inline"}; ` +
@@ -1195,7 +1219,9 @@ async function serveNodeContent(req, res, node) {
   if (req.method === "HEAD" || total === 0) return res.end();
 
   let closed = false;
-  res.on("close", () => (closed = true));
+  res.on("close", () => {
+    if (!res.writableEnded) closed = true;
+  });
   try {
     let pos = 0;
     for (const c of chunks) {
@@ -1229,7 +1255,22 @@ api.get("/files/:id/content", auth, async (req, res) => {
   serveNodeContent(req, res, await getNode(req.params.id));
 });
 
-api.get("/share/:id/content", async (req, res) => {
+function setPublicShareHeaders(res) {
+  res.set({
+    "X-Robots-Tag": "noindex",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+  });
+}
+
+api.options(["/share/:id/content", "/share/:id/content/:filename"], (_req, res) => {
+  setPublicShareHeaders(res);
+  res.status(204).end();
+});
+
+api.get(["/share/:id/content", "/share/:id/content/:filename"], async (req, res) => {
+  setPublicShareHeaders(res);
   const share = await getShare(req.params.id);
   if (!share) return bad(res, 404, "share link not found");
   serveNodeContent(req, res, await getNode(share.file_id));

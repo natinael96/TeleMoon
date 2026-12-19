@@ -130,6 +130,22 @@ export const CheckIcon = (p) => (
   </S>
 );
 
+export const KeyIcon = (p) => (
+  <S {...p}>
+    <circle cx="7.5" cy="15.5" r="4.5" />
+    <path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3" />
+  </S>
+);
+
+export const ServerIcon = (p) => (
+  <S {...p}>
+    <rect x="3" y="4" width="18" height="7" rx="2" />
+    <rect x="3" y="13" width="18" height="7" rx="2" />
+    <line x1="7" y1="7.5" x2="7.01" y2="7.5" />
+    <line x1="7" y1="16.5" x2="7.01" y2="16.5" />
+  </S>
+);
+
 export function iconFor(node) {
   if (node.type === "folder") return FolderIcon;
   const m = node.mime || "", n = node.name.toLowerCase();

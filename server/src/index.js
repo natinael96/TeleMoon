@@ -1,7 +1,7 @@
 import express from "express";
-import cors from "cors";
 import fs from "node:fs";
 import path from "node:path";
+import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { cfg } from "./config.js";
 import { connectDB } from "./db.js";
@@ -10,11 +10,42 @@ import { initTelegram, tg } from "./telegram.js";
 import { startBackgroundJobs } from "./jobs.js";
 import { learnPublicUrl } from "./keepalive.js";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function spawnWorkerProcess() {
+  if (cfg.disableWorkerSpawn) return null;
+  const workerScript = path.join(__dirname, "worker.js");
+  let child = null;
+  let shuttingDown = false;
+
+  const start = () => {
+    if (shuttingDown) return;
+    child = fork(workerScript, [], { stdio: "inherit" });
+    child.on("exit", (code, signal) => {
+      if (!shuttingDown && code !== 0) {
+        console.warn(`[worker] exited (code=${code}, signal=${signal}); restarting in 5s`);
+        setTimeout(start, 5000);
+      }
+    });
+  };
+
+  start();
+
+  const stop = () => {
+    shuttingDown = true;
+    if (child && !child.killed) {
+      child.kill("SIGTERM");
+    }
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  return stop;
+}
+
 (async () => {
   await connectDB();
 
   const app = express();
-  app.use(cors());
   app.use(express.json({ limit: "2mb" })); // metadata only; parts are raw streams
 
   // Auto-learn public URL for self-ping keep-alive
@@ -40,10 +71,7 @@ import { learnPublicUrl } from "./keepalive.js";
   app.use("/api", api);
 
   // Serve the built web app when web/dist exists (single-service deploy).
-  const dist = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../../web/dist"
-  );
+  const dist = path.resolve(__dirname, "../../web/dist");
   if (fs.existsSync(dist)) {
     app.use(express.static(dist));
     app.get("*", (req, res, next) => {
@@ -57,6 +85,7 @@ import { learnPublicUrl } from "./keepalive.js";
   );
 
   startBackgroundJobs();
+  spawnWorkerProcess();
 
   initTelegram().catch((e) => {
     tg.error = e.message;

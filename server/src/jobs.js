@@ -1,6 +1,7 @@
 import { now, Blob, Chunk, Node, FileVersion } from "./db.js";
 import { deleteMessages } from "./telegram.js";
 import { startKeepAlive } from "./keepalive.js";
+import { cleanupAbandonedUploadSessions } from "./v1.js";
 
 /**
  * Blob Garbage Collection job.
@@ -107,8 +108,14 @@ export function startBackgroundJobs() {
     createDBSnapshot().catch((e) => console.error("[snapshot scheduled error]", e.message));
   }, 24 * 60 * 60 * 1000);
 
-  // Initial dry-run GC check 10 seconds after boot
+  // Run abandoned upload-session cleanup every 30 minutes
+  setInterval(() => {
+    cleanupAbandonedUploadSessions().catch((e) => console.error("[session cleanup error]", e.message));
+  }, 30 * 60 * 1000);
+
+  // Initial dry-run GC check and session cleanup 10 seconds after boot
   setTimeout(() => {
     runBlobGC({ dryRun: true }).catch(() => {});
+    cleanupAbandonedUploadSessions().catch(() => {});
   }, 10000);
 }
