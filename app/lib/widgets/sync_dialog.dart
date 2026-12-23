@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import '../api_service.dart';
 import '../sync/sync_engine.dart';
 import '../sync/sync_setup.dart';
+import 'track_folder.dart';
 
 class SyncDialog extends StatefulWidget {
   const SyncDialog({super.key});
@@ -16,7 +17,6 @@ class SyncDialog extends StatefulWidget {
 
 class _SyncDialogState extends State<SyncDialog> {
   final _pathController = TextEditingController();
-  final _customPathController = TextEditingController();
 
   List<Map<String, dynamic>> _availableFolders = [];
   bool _loadingFolders = false;
@@ -143,26 +143,8 @@ class _SyncDialogState extends State<SyncDialog> {
     }
   }
 
-  Future<void> _addCustomTrackedPath() async {
-    final path = _customPathController.text.trim();
-    if (path.isEmpty) return;
-    _customPathController.clear();
-    await SyncEngine.instance.trackPath(path);
-    await _loadAvailableFolders();
-    if (mounted) {
-      final isDark = Theme.of(context).brightness == Brightness.dark;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Now tracking: $path',
-            style: TextStyle(color: isDark ? const Color(0xFFE9ECFA) : Colors.white),
-          ),
-          backgroundColor: isDark ? const Color(0xFF1D2340) : const Color(0xFF1C1917),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        ),
-      );
-    }
+  Future<void> _trackFolder() async {
+    if (await trackDeviceFolder(context)) await _loadAvailableFolders();
   }
 
   @override
@@ -290,11 +272,12 @@ class _SyncDialogState extends State<SyncDialog> {
                     children: [
                       Icon(Icons.folder_special, size: 16, color: moonColor),
                       const SizedBox(width: 8),
-                      Text(
-                        'Tracked Folders & Files',
-                        style: GoogleFonts.spaceGrotesk(fontSize: 13, fontWeight: FontWeight.w600, color: textColor),
+                      Expanded(
+                        child: Text(
+                          'Tracked Folders & Files',
+                          style: GoogleFonts.spaceGrotesk(fontSize: 13, fontWeight: FontWeight.w600, color: textColor),
+                        ),
                       ),
-                      const Spacer(),
                       TextButton(
                         onPressed: () async {
                           for (final item in _availableFolders) {
@@ -382,7 +365,7 @@ class _SyncDialogState extends State<SyncDialog> {
                                                 overflow: TextOverflow.ellipsis,
                                               ),
                                               Text(
-                                                relPath,
+                                                state.linkedFolders[relPath] ?? relPath,
                                                 style: GoogleFonts.jetBrainsMono(fontSize: 10, color: mutedColor),
                                                 maxLines: 1,
                                                 overflow: TextOverflow.ellipsis,
@@ -435,37 +418,20 @@ class _SyncDialogState extends State<SyncDialog> {
                               ),
                   ),
 
-                  // Add Custom Tracked Path Row
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _customPathController,
-                          style: GoogleFonts.jetBrainsMono(fontSize: 12, color: textColor),
-                          decoration: InputDecoration(
-                            hintText: 'Track custom folder path (e.g. Work/Projects)',
-                            isDense: true,
-                            hintStyle: GoogleFonts.spaceGrotesk(fontSize: 11, color: isDark ? const Color(0xFF6B749E) : const Color(0xFF9E9585)),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                          ),
-                          onSubmitted: (_) => _addCustomTrackedPath(),
-                        ),
+                  if (canTrackDeviceFolders) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: _trackFolder,
+                      icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+                      label: const Text('Track a folder', style: TextStyle(fontSize: 12)),
+                      style: OutlinedButton.styleFrom(
+                        side: BorderSide(color: borderStrong),
+                        foregroundColor: isDark ? moonColor : moonDeepColor,
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
                       ),
-                      const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        onPressed: _addCustomTrackedPath,
-                        icon: const Icon(Icons.add, size: 14),
-                        label: const Text('Track', style: TextStyle(fontSize: 12)),
-                        style: OutlinedButton.styleFrom(
-                          side: BorderSide(color: borderStrong),
-                          foregroundColor: isDark ? moonColor : moonDeepColor,
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-                        ),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
 
                   // SYNC STATUS & CONTROLS
                   const SizedBox(height: 20),

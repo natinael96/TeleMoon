@@ -55,12 +55,14 @@ class LocalScanner {
   static Future<Map<String, ScannedItem>> scan(
     Directory rootDir, {
     Map<String, ScannedItem>? previousScan,
+    void Function()? check,
   }) async {
     final result = <String, ScannedItem>{};
     if (!await rootDir.exists()) return result;
 
     Future<void> visit(Directory dir) async {
       await for (final entity in dir.list(followLinks: false)) {
+        check?.call(); // may throw to stop a long scan
         if (entity is Link) continue; // Never follow symlinks/junctions
         final isDir = entity is Directory;
         if (isIgnored(p.basename(entity.path), isDir: isDir)) continue;

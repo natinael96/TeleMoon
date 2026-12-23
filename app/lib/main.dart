@@ -12,6 +12,7 @@ import 'sync/sync_engine.dart';
 import 'sync/sync_setup.dart';
 import 'upload_queue.dart';
 import 'widgets/drive_actions.dart';
+import 'widgets/track_folder.dart';
 import 'widgets/sync_dialog.dart';
 import 'widgets/error_banner.dart';
 import 'widgets/server_config_dialog.dart';
@@ -1254,6 +1255,12 @@ class _DriveScreenState extends State<DriveScreen> {
     );
   }
 
+  Future<void> _trackFolder() async {
+    if (!await trackDeviceFolder(context)) return;
+    await SyncEngine.instance.sync(linkedOnly: true);
+    if (mounted) await _fetchDrive();
+  }
+
   void _openSyncDialog() {
     showDialog(
       context: context,
@@ -1277,14 +1284,10 @@ class _DriveScreenState extends State<DriveScreen> {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final moonColor = isDark ? const Color(0xFFF0D9A8) : const Color(0xFFC48722);
-    final moonDeepColor = isDark ? const Color(0xFFC9A96A) : const Color(0xFF966310);
     final mutedColor = isDark ? const Color(0xFF9099BE) : const Color(0xFF736B5E);
     final lineColor = isDark ? const Color(0xFF262D4A) : const Color(0xFFE5DFD3);
     final userHandle = ApiService().handle ?? 'user';
     final userAvatarChar = userHandle.isNotEmpty ? userHandle[0].toUpperCase() : 'U';
-
-    final currentTrackingPath = _currentRelPath;
-    final isCurrentFolderTracked = _isFolderTracked(currentTrackingPath);
 
     final isCompact = MediaQuery.of(context).size.width < 560;
 
@@ -1303,8 +1306,11 @@ class _DriveScreenState extends State<DriveScreen> {
         title: Row(
           children: [
             Icon(Icons.nightlight_round, color: moonColor, size: 24),
-            const SizedBox(width: 8),
-            Text('TeleMoon', style: theme.textTheme.titleLarge),
+            // A phone has no room for the name beside the buttons.
+            if (!isCompact) ...[
+              const SizedBox(width: 8),
+              Text('TeleMoon', style: theme.textTheme.titleLarge),
+            ],
           ],
         ),
         bottom: PreferredSize(
@@ -1526,45 +1532,26 @@ class _DriveScreenState extends State<DriveScreen> {
                   onPressed: _newFolder,
                 ),
 
-                // "TRACK THIS FOLDER" BUTTON (the drive's top level has no path of its own)
-                if (currentTrackingPath.isEmpty)
+                // Opens the device's folder picker. Drive items have their own bookmark buttons.
+                if (!canTrackDeviceFolders)
                   const SizedBox.shrink()
                 else if (isCompact)
                   IconButton(
-                    tooltip: isCurrentFolderTracked ? 'Tracked for Sync (tap to untrack)' : 'Track this folder',
-                    icon: Icon(
-                      isCurrentFolderTracked ? Icons.check_circle_rounded : Icons.bookmark_add_outlined,
-                      size: 20,
-                      color: isCurrentFolderTracked ? (isDark ? const Color(0xFFF0D9A8) : const Color(0xFF966310)) : mutedColor,
-                    ),
-                    onPressed: () => _toggleFolderTracking(currentTrackingPath),
+                    tooltip: 'Track a folder',
+                    icon: Icon(Icons.bookmark_add_outlined, size: 20, color: mutedColor),
+                    onPressed: _trackFolder,
                   )
                 else
                   OutlinedButton.icon(
-                    onPressed: () => _toggleFolderTracking(currentTrackingPath),
-                    icon: Icon(
-                      isCurrentFolderTracked ? Icons.check_circle_rounded : Icons.bookmark_add_outlined,
-                      size: 16,
-                      color: isCurrentFolderTracked ? (isDark ? const Color(0xFFF0D9A8) : const Color(0xFF966310)) : mutedColor,
-                    ),
+                    onPressed: _trackFolder,
+                    icon: Icon(Icons.bookmark_add_outlined, size: 16, color: mutedColor),
                     label: Text(
-                      isCurrentFolderTracked ? 'Tracked for Sync' : 'Track this folder',
-                      style: TextStyle(
-                        color: isCurrentFolderTracked
-                            ? (isDark ? const Color(0xFFF0D9A8) : const Color(0xFF966310))
-                            : (isDark ? const Color(0xFFE9ECFA) : const Color(0xFF1C1917)),
-                        fontSize: 12,
-                        fontWeight: isCurrentFolderTracked ? FontWeight.w700 : FontWeight.w500,
-                      ),
+                      'Track a folder',
+                      style: TextStyle(color: isDark ? const Color(0xFFE9ECFA) : const Color(0xFF1C1917), fontSize: 12),
                     ),
                     style: OutlinedButton.styleFrom(
-                      side: BorderSide(
-                        color: isCurrentFolderTracked ? moonDeepColor : lineColor,
-                        width: 1.2,
-                      ),
-                      backgroundColor: isCurrentFolderTracked
-                          ? (isDark ? const Color(0xFF1D2340) : const Color(0xFFF5EFE6))
-                          : (isDark ? const Color(0xFF171C30) : Colors.white),
+                      side: BorderSide(color: lineColor, width: 1.2),
+                      backgroundColor: isDark ? const Color(0xFF171C30) : Colors.white,
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                     ),

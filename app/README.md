@@ -12,6 +12,17 @@ npm run test:app           # from the repo root: the same tests plus live ones a
 
 `npm run test:app` needs MongoDB on `127.0.0.1:27017`. Telegram is replaced by an in-memory one, and the tests use their own database, `telemoon_app_test`, which is emptied afterwards.
 
+### On a phone or emulator
+
+`integration_test/device_test.dart` runs the real app on a device: login, upload, sync, a tracked shared folder, sign out.
+
+```bash
+PORT=8123 node server/test/app-server.js                 # from the repo root, keep it running
+adb reverse tcp:8123 tcp:8123
+adb shell appops set com.example.app MANAGE_EXTERNAL_STORAGE allow   # once the app is installed
+flutter test integration_test/device_test.dart --dart-define=TELEMOON_TEST_API=http://127.0.0.1:8123/api
+```
+
 ## Uploads
 
 Files go up in small parts, one file at a time. If the connection drops or the app closes, uploading the same file again sends only the missing parts. Phones suspend apps in the background, so keep TeleMoon open while a large file is uploading.
@@ -20,6 +31,8 @@ Files go up in small parts, one file at a time. If the connection drops or the a
 
 - **Sync Now** compares the local folder with the drive once. **Keep in sync** repeats that every 30 seconds while the app is open, and is off until you turn it on.
 - Changes, renames, moves and deletes go both ways. If a file changed on both sides, the drive's version keeps the name and yours is kept as a "conflicted copy".
+- **Track a folder** opens the device's folder picker (Windows, Linux, Android). The folder stays where it is and is kept the same as a folder on your drive while the app is open, even with "Keep in sync" off. Untracking it, or deleting its drive folder, leaves your files alone. If it cannot be read (unplugged disk, permission removed) nothing is deleted on the drive.
+- On Android, tracking a folder needs "Allow access to manage all files". Only the phone's own storage works, not SD cards. Google Play reviews apps that ask for this permission.
 - Untracked items stay on the drive and are not copied to this device. The closest rule wins, so you can track one file inside an untracked folder.
 - Hidden files, `*.tmp`, `node_modules` and similar are never synced.
 - Changing the folder or the account starts fresh and never deletes anything from the drive.

@@ -170,6 +170,17 @@ class SyncDB {
     await setKv('excluded_paths', jsonEncode(paths));
   }
 
+  /// Drive folder path -> the folder on this device that holds it, for folders kept outside the sync folder.
+  Future<Map<String, String>> getLinkedFolders() async {
+    try {
+      return Map<String, String>.from(jsonDecode(await getKv('linked_folders') ?? '{}') as Map);
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveLinkedFolders(Map<String, String> links) => setKv('linked_folders', jsonEncode(links));
+
   Future<List<SyncEntry>> getAllEntries() async {
     final d = await db;
     final rows = await d.query('entries');
@@ -263,7 +274,7 @@ class SyncDB {
       await t.delete('pending_ops');
       await t.delete('kv', where: "key = 'last_cursor'");
       if (trackingRules) {
-        await t.delete('kv', where: "key IN ('tracked_paths', 'excluded_paths', 'selective_sync_mode')");
+        await t.delete('kv', where: "key IN ('tracked_paths', 'excluded_paths', 'selective_sync_mode', 'linked_folders')");
       }
     });
   }
