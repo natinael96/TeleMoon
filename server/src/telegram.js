@@ -22,6 +22,7 @@ export const tg = {
   ready: false,
   mode: null, // "bot" | "user"
   botUsername: null,
+  botId: null,
   error: null,
 };
 
@@ -166,6 +167,7 @@ export async function initTelegram({ enableIndexer = true } = {}) {
   try {
     const me = await client.getMe();
     if (me?.username) tg.botUsername = me.username;
+    if (me?.id) tg.botId = String(me.id);
     premium = tg.mode === "user" && Boolean(me?.premium);
   } catch (e) {
     console.warn("[tg] could not read account details; assuming the 2 GB limit:", e.message);
@@ -194,6 +196,10 @@ export async function initTelegram({ enableIndexer = true } = {}) {
   // (bot-mode setup aid); once linked it indexes foreign document posts (server only).
   if (enableIndexer) {
     client.addEventHandler(onChannelPost, new NewMessage({}));
+    if (tg.mode === "bot") {
+      const { onLinkUpdate } = await import("./telegram-link.js");
+      client.addEventHandler(onLinkUpdate, new Raw({}));
+    }
   }
 
   // Channel: DB setting (linked from the UI) wins; TG_CHANNEL_ID is a seed; fallback to linked users' channels.

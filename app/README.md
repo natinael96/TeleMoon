@@ -23,6 +23,24 @@ adb shell appops set com.example.app MANAGE_EXTERNAL_STORAGE allow   # once the 
 flutter test integration_test/device_test.dart --dart-define=TELEMOON_TEST_API=http://127.0.0.1:8123/api
 ```
 
+## Releases and updates
+
+Every push to `main` that changes `app/` builds a new version and publishes it at <https://github.com/eyuelkebede20/TeleMoon/releases>. Installed release builds look there at start, when reopened, and every 3 hours while open, and show "Update now". **Check for updates** in the account menu asks right away.
+
+- **Windows:** the app downloads the new version, closes, replaces its files and opens again. It must be in a folder you may write to.
+- **Android:** the app downloads the APK and Android asks to install it. The first time it also asks to allow installs from TeleMoon.
+- **Others:** the notice links to the release page.
+
+Android only accepts an update signed with the same key as the installed app. Keep that key safe: without it, nobody can update. The workflow reads it from these repository secrets, and skips Android without them:
+
+| Secret | Value |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | the keystore file, base64-encoded |
+| `ANDROID_KEYSTORE_PASSWORD` | its password (used for the key too) |
+| `ANDROID_KEY_ALIAS` | the key's name in it |
+
+For signed builds on your own PC, put the same values in `app/android/key.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). Git ignores that file.
+
 ## Uploads
 
 Files go up in small parts, one file at a time. If the connection drops or the app closes, uploading the same file again sends only the missing parts. Phones suspend apps in the background, so keep TeleMoon open while a large file is uploading.

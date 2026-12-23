@@ -47,6 +47,8 @@ export const api = {
   me: () => j("GET", "/api/auth/me"),
   logout: () => j("POST", "/api/auth/logout").catch(() => ({})),
   mediaToken: () => j("GET", "/api/auth/media-token"),
+  startTelegramLink: () => j("POST", "/api/tg/link", {}),
+  telegramLink: () => j("GET", "/api/tg/link"),
   dialogs: () => j("GET", "/api/tg/dialogs"),
   connect: (link) => j("POST", "/api/tg/connect", { link }),
   saveChannel: (channel_id) => j("POST", "/api/user/channel", { channel_id }),

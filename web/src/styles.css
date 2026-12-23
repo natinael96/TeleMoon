@@ -525,3 +525,14 @@ input:-webkit-autofill:active {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* Connect Telegram: three quiet steps and one gold button */
+.tg-connect { display: grid; gap: 14px; justify-items: center; }
+.tg-steps { list-style: none; counter-reset: step; margin: 0; padding: 0; display: grid; gap: 10px; text-align: left; max-width: 420px; }
+.tg-steps li { counter-increment: step; display: grid; grid-template-columns: 24px 1fr; gap: 10px; color: var(--muted); }
+.tg-steps li::before { content: counter(step); width: 24px; height: 24px; line-height: 22px; text-align: center; border: 1px solid var(--line-strong); border-radius: 50%; font-family: var(--mono); font-size: 0.75rem; }
+.tg-steps li.now { color: var(--text); }
+.tg-steps li.now::before { border-color: var(--moon); color: var(--moon); }
+.tg-steps li.past::before { content: "✓"; }
+.tg-connect p { margin: 0; }
+.auth-card .btn-moon { justify-content: center; text-align: center; }

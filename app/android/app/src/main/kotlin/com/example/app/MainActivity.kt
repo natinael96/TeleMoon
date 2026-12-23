@@ -7,11 +7,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
-/** Lets the app read and write a folder the user picked, which Android guards with its own permission. */
+/** What needs Android itself: access to folders the user picked, and installing an update. */
 class MainActivity : FlutterActivity() {
     private var waiting: MethodChannel.Result? = null
 
@@ -21,6 +23,7 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "hasAccess" -> result.success(hasAccess())
                 "askAccess" -> askAccess(result)
+                "installApk" -> installApk(call.arguments as String, result)
                 else -> result.notImplemented()
             }
         }
@@ -50,6 +53,34 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var apkWaiting: Pair<String, MethodChannel.Result>? = null
+
+    /** Hands a downloaded update to Android's installer, which asks the user to confirm. */
+    private fun installApk(path: String, result: MethodChannel.Result) {
+        if (mayInstall()) return openInstaller(path, result)
+        apkWaiting?.second?.success(false)
+        apkWaiting = path to result
+        startActivityForResult(
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")), REQUEST_INSTALL)
+    }
+
+    private fun mayInstall() = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()
+
+    private fun openInstaller(path: String, result: MethodChannel.Result) {
+        val uri = FileProvider.getUriForFile(this, "$packageName.updates", File(path))
+        startActivity(
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        result.success(true)
+    }
+
+    private fun installAnswer() {
+        val (path, result) = apkWaiting ?: return
+        apkWaiting = null
+        if (mayInstall()) openInstaller(path, result) else result.success(false)
+    }
+
     private fun answer() {
         waiting?.success(hasAccess())
         waiting = null
@@ -57,7 +88,11 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Flutter's activity still uses it")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == REQUEST) answer() else super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            REQUEST -> answer()
+            REQUEST_INSTALL -> installAnswer()
+            else -> super.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -66,5 +101,6 @@ class MainActivity : FlutterActivity() {
 
     private companion object {
         const val REQUEST = 4711
+        const val REQUEST_INSTALL = 4712
     }
 }

@@ -13,7 +13,7 @@ Browser (React/Vite, web/) ── JSON /api ──► Express (server/src)
 - `server/src/config.js` env → cfg. `db.js` schema + FS helpers + settings KV. `telegram.js` MTProto connect, channel linking (setChannel/connectByLink/listDialogs), sendDocument, streamRange, deleteMessages, channel indexer. `routes.js` all endpoints. `index.js` wiring + serves `web/dist` when built.
 - `server/src/uploads.js` web/drop/Flutter upload pipeline (small parts → chunk files → Telegram in the background). `v1.js` API-key uploads. `video-jobs.js` queues playable-segment jobs, `worker.js` (own process) runs them with `ffmpeg.js`.
 - `web/src/api.js` fetch wrapper. `upload.js` resumable uploader (part retry, pause, resume, cancel). `VideoSegments.jsx` playable parts in the preview. `Drive.jsx` browser UI (card grid). `Connect.jsx` storage linking (paste link / pick dialog). `Auth.jsx` @handle entry. `icons.jsx` incl. MoonProgress (signature: uploads render as a waxing moon).
-- `app/lib/` Flutter app (desktop + mobile). `api_service.dart` session + API. `chunked_upload.dart` resumable part uploader, used by all three upload paths. `upload_queue.dart` drive uploads. `sync/`: `sync_engine.dart` (one `_SyncRun` per sync), `planner.dart` (pure decisions), `scanner.dart`, `sync_db.dart`, `sync_setup.dart` (folder choice, Android storage permission). `widgets/drive_actions.dart` uploads box, file sheet, playable parts. `widgets/track_folder.dart` the "Track a folder" button (device folder picker).
+- `app/lib/` Flutter app (desktop + mobile). `api_service.dart` session + API. `chunked_upload.dart` resumable part uploader, used by all three upload paths. `upload_queue.dart` drive uploads. `sync/`: `sync_engine.dart` (one `_SyncRun` per sync), `planner.dart` (pure decisions), `scanner.dart`, `sync_db.dart`, `sync_setup.dart` (folder choice, Android storage permission). `widgets/drive_actions.dart` uploads box, file sheet, playable parts. `updater.dart` + `widgets/update_banner.dart` updates from GitHub releases. `widgets/connect_telegram.dart` bot linking. `widgets/track_folder.dart` the "Track a folder" button (device folder picker).
 - `server/test/app-server.js` the real API with an in-memory Telegram; `npm run test:app` runs all app tests against it.
 - `docs/UPLOADS.md` how uploads work, web and API, with a runnable example. `docs/API_V1.md` API reference.
 - `design-principle.md` (repo root) is the design source of truth — check every UI change against it.
@@ -31,11 +31,16 @@ Browser (React/Vite, web/) ── JSON /api ──► Express (server/src)
 9. **Web and drop videos get no public links.** The worker only creates shares for jobs with an `api_key_id`.
 10. **App sync notes belong to one account and one folder** (`scope_account`, `scope_root` in the sync DB). When either changes, or the folder is missing, forget the notes; never read absent files as deletes. The same goes for each linked folder (tracked in place, outside the sync folder): missing, unreadable or without Android's permission means "skip it", and deleting its drive folder only ends the tracking. Names the scanner ignores must not be mirrored, for the same reason.
 
+11. **Only Telegram decides whose channel it is.** `/tg/connect` (paste any id) stays admin-only. Everyone else connects through the bot (`telegram-link.js`): one-time code, then the server checks with Telegram that both the person and the bot may post and delete there.
+12. **App updates come only from `app-v*` releases of this repo**, checked against GitHub's sha256, and every Android version must be signed with the same key.
+
 ## API surface (all under /api, Bearer JWT; `?t=` accepted for content URLs)
 
 ```
 GET  /status                                   public health + channel + mode + chunkBytes
 POST /auth/enter {handle,password}             one door: known @handle signs in, new one is claimed
+POST /tg/link → {url,appUrl}                   start "Connect Telegram"; GET /tg/link = {state,error,channel}
+GET  /public-status                            bot name, `signup`: open | invite | closed
 GET  /tg/dialogs                               channels/supergroups of the account (user session only)
 POST /tg/connect {link}                        t.me/+HASH | @name | -100… → join/resolve, persist in settings
 GET  /nodes/:id/children                       {folder,breadcrumb,children}; id 'root'
@@ -86,7 +91,10 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 - 2026-12-23 Unique blob index `(user_id, sha256, size)` for verified blobs now actually builds (it mixed `sparse` with a partial filter). Refused indexes are logged as `[db] index on …`; check duplicates with `node server/scripts/check-duplicate-blobs.js` (read-only).
 - 2026-12-23 App sync rewritten after live tests showed it could empty the drive (changed or missing sync folder, untrack + free space, ignored names). It now follows renames and moves both ways, keeps going past a bad file, and never deletes a local folder that still holds unsynced work. Syncing by itself is opt-in ("Keep in sync"), because it copies everything tracked to the device.
 - 2026-12-23 "Track a folder" opens the device's folder picker and links that folder in place to a top-level drive folder (`linked_folders` in the sync DB). Linked folders sync by themselves while the app is open, without pulling in the rest of the drive. Android needs "All files access" (`MANAGE_EXTERNAL_STORAGE`) for this, which Google Play only allows after review. Not on iOS/macOS: the sandbox forgets picked folders.
-- 2026-12-23 App keeps the single `/auth/enter` door; a newly claimed handle is announced, a refused session leads back to login, and changing server drops the session.
+- 2026-12-23 A refused session leads back to login, and changing server drops the session.
+- 2026-12-23 Sign-up is its own labelled button on web and app (`/auth/signup`, `/auth/login`); people did not understand the single door. `/auth/enter` stays for older apps.
+- 2026-12-23 "Connect Telegram": the bot shows a channel button (`KeyboardButtonRequestPeer`) and Telegram makes the bot admin of the picked channel. `t.me/<bot>?startchannel` is the fallback for clients without that button.
+- 2026-12-23 `release-app.yml` publishes version 1.1.<run> for every push to main that touches `app/`. The app looks at the newest release at start, every 3 h and on resume. Windows swaps its own files and restarts; Android opens the system installer. Android needs the signing secrets (see app/README.md).
 
 ## Roadmap
 

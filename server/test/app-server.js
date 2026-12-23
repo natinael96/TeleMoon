@@ -19,6 +19,7 @@ const { connectDB, User } = await import("../src/db.js");
 const { resetRateLimitsForTests } = await import("../src/auth.js");
 const { api } = await import("../src/routes.js");
 const { tg } = await import("../src/telegram.js");
+const { onLinkUpdate } = await import("../src/telegram-link.js");
 const { Api } = telegram;
 
 // Emptied rather than dropped: rebuilding every index is the slowest part of starting up.
@@ -40,7 +41,7 @@ const channel = new Api.Channel({
 const messages = new Map();
 let nextId = 1;
 Object.assign(tg, {
-  ready: true, mode: "bot", channel,
+  ready: true, mode: "bot", botUsername: "moon_test_bot", botId: "42", channel,
   client: {
     getEntity: async () => channel,
     getInputEntity: async () => new Api.InputPeerChannel({ channelId: channel.id, accessHash: channel.accessHash }),
@@ -51,6 +52,8 @@ Object.assign(tg, {
     },
     getMessages: async (_p, { ids }) => ids.map((id) => (messages.has(id) ? { id, media: { id } } : null)),
     iterDownload: async function* ({ file, offset }) { yield messages.get(file.id).subarray(Number(offset)); },
+    sendMessage: async () => ({}),
+    invoke: async () => ({ participant: new Api.ChannelParticipantCreator({ userId: bigInt(1), adminRights: new Api.ChatAdminRights({}) }) }),
     deleteMessages: async (_p, ids) => { ids.forEach((id) => messages.delete(id)); },
   },
 });
@@ -63,6 +66,16 @@ app.use(express.json());
 app.post("/api/test/link", async (req, res) => {
   await User.updateOne({ handle: req.body.handle }, { $set: { channel_id: "-100777111222", is_admin: true } });
   resetRateLimitsForTests();
+  res.json({ ok: true });
+});
+// Test-only: what Telegram sends when the person opens the bot link and picks a channel.
+app.post("/api/test/telegram-pick", async (req, res) => {
+  const from = new Api.PeerUser({ userId: bigInt(1000 + Math.floor(Math.random() * 1e9)) });
+  await onLinkUpdate({ className: "UpdateNewMessage", message: { className: "Message", peerId: from, message: `/start ${req.body.code}` } });
+  await onLinkUpdate({
+    className: "UpdateNewMessage",
+    message: { className: "MessageService", peerId: from, action: new Api.MessageActionRequestedPeer({ buttonId: 1, peers: [new Api.PeerChannel({ channelId: channel.id })] }) },
+  });
   res.json({ ok: true });
 });
 app.use("/api", api);

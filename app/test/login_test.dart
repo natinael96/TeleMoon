@@ -42,7 +42,7 @@ void main() {
       await tester.pumpWidget(const TeleMoonApp());
       await tester.enterText(find.byType(TextField).first, handle);
       await tester.enterText(find.byType(TextField).last, password);
-      await tester.tap(find.text('Enter'));
+      await tester.tap(find.text('Log in'));
       for (var i = 0; i < 10; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
@@ -50,7 +50,7 @@ void main() {
   }
 
   http.Response server(http.Request r, {String? channel = '-1001', bool created = false}) {
-    if (r.url.path.endsWith('/auth/enter')) {
+    if (r.url.path.endsWith('/auth/login') || r.url.path.endsWith('/auth/signup')) {
       return _json({
         'token': 'tok',
         'user': {'id': 'u1', 'handle': 'luna', 'channel_id': channel},
@@ -76,21 +76,56 @@ void main() {
     expect(find.byType(LinkStorageScreen), findsOneWidget);
   });
 
-  testWidgets('a newly claimed handle is announced, since it may be a typo', (tester) async {
-    await enter(tester, (r) => server(r, created: true));
-    expect(find.text('New account @luna created.'), findsOneWidget);
+  testWidgets('sign up: its own button, the password twice, then Link Storage', (tester) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    http.Response answer(http.Request r) => r.url.path.endsWith('/public-status')
+        ? _json({'signup': 'invite'})
+        : server(r, channel: null, created: true);
+    await serve(answer, () async {
+      Future<void> settle() async {
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
+
+      await tester.pumpWidget(const TeleMoonApp());
+      await tester.tap(find.text('Sign up'));
+      await settle();
+      await tester.enterText(find.byType(TextField).at(0), 'Luna');
+      await tester.enterText(find.byType(TextField).at(1), 'secret1');
+      await tester.enterText(find.byType(TextField).at(2), 'secret2');
+      await tester.enterText(find.byType(TextField).at(3), ' moon ');
+      await tester.tap(find.text('Create account'));
+      await settle();
+      expect(find.text('The two passwords are not the same.'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).at(2), 'secret1');
+      await tester.tap(find.text('Create account'));
+      await settle();
+    });
+    final sent = seen.firstWhere((r) => r.url.path.endsWith('/auth/signup'));
+    expect(jsonDecode(sent.body), {'handle': 'luna', 'password': 'secret1', 'inviteCode': 'moon'});
+    expect(find.byType(LinkStorageScreen), findsOneWidget);
+    expect(find.text('Connect Telegram'), findsOneWidget);
+  });
+
+  testWidgets('a server that takes nobody new says so', (tester) async {
+    await serve((_) => _json({'signup': 'closed'}), () async {
+      await tester.pumpWidget(const TeleMoonApp());
+      await tester.tap(find.text('Sign up'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+    });
+    expect(find.textContaining('not taking new accounts'), findsOneWidget);
+    expect(tester.widget<ElevatedButton>(find.byType(ElevatedButton)).onPressed, isNull);
   });
 
   testWidgets('a wrong password stays on the login screen and says why', (tester) async {
-    await enter(tester, (_) => _json({'error': 'wrong password for @luna'}, 401));
-    expect(find.text('wrong password for @luna'), findsOneWidget);
+    await enter(tester, (_) => _json({'error': 'Invalid handle or password'}, 401));
+    expect(find.text('Invalid handle or password'), findsOneWidget);
     expect(find.byType(AuthScreen), findsOneWidget);
     expect(api.isAuthenticated, isFalse);
-  });
-
-  testWidgets('an unknown handle on a closed server is explained', (tester) async {
-    await enter(tester, (_) => _json({'error': 'Sign-up is disabled'}, 403));
-    expect(find.textContaining('There is no account @luna'), findsOneWidget);
   });
 
   testWidgets('a web page instead of a server is not a login', (tester) async {

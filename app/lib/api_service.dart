@@ -139,15 +139,38 @@ class ApiService {
         if (_token != null) 'Authorization': 'Bearer $_token',
       };
 
-  Future<Map<String, dynamic>> login(String rawHandle, String password) async {
+  Future<Map<String, dynamic>> login(String rawHandle, String password) => _enter('/auth/login', rawHandle, password);
+
+  /// Creates an account and signs in to it.
+  Future<Map<String, dynamic>> signUp(String rawHandle, String password, {String? inviteCode}) =>
+      _enter('/auth/signup', rawHandle, password, inviteCode: inviteCode);
+
+  /// Whether this server takes new people: "open", "invite" or "closed". Older servers do not say.
+  Future<String> signupMode() async {
+    try {
+      final res = await http.get(Uri.parse('$baseUrl/public-status')).timeout(const Duration(seconds: 10));
+      return (jsonDecode(res.body) as Map)['signup'] as String? ?? 'open';
+    } catch (_) {
+      return 'open'; // the server still decides
+    }
+  }
+
+  Future<Map<String, dynamic>> startTelegramLink() => _call('POST', '/tg/link', {});
+  Future<Map<String, dynamic>> telegramLink() => _call('GET', '/tg/link');
+
+  Future<Map<String, dynamic>> _enter(String path, String rawHandle, String password, {String? inviteCode}) async {
     final cleanHandle = rawHandle.trim().replaceFirst(RegExp(r'^@'), '').toLowerCase();
-    final endpoint = '$baseUrl/auth/enter';
+    final endpoint = '$baseUrl$path';
     try {
       final res = await http
           .post(
             Uri.parse(endpoint),
             headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({'handle': cleanHandle, 'password': password}),
+            body: jsonEncode({
+              'handle': cleanHandle,
+              'password': password,
+              if (inviteCode != null && inviteCode.trim().isNotEmpty) 'inviteCode': inviteCode.trim(),
+            }),
           )
           .timeout(const Duration(seconds: 15));
 
@@ -160,11 +183,7 @@ class ApiService {
         await setUser(Map<String, dynamic>.from(data['user'] as Map));
         return data;
       }
-      final message = _extractError(res, endpoint);
-      // Signing in and signing up share one door, so a mistyped handle reaches the sign-up rules.
-      throw ApiException(message == 'Sign-up is disabled'
-          ? 'There is no account @$cleanHandle on this server, and it does not take new ones.'
-          : message);
+      throw ApiException(_extractError(res, endpoint));
     } on ApiException {
       rethrow;
     } catch (e) {

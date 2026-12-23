@@ -32,6 +32,7 @@ import { addSSEClient, emitSyncChange } from "./sync.js";
 import {
   tg, streamRange, connectByLink, listDialogs, resolvePeer, normalizeChannelRef,
 } from "./telegram.js";
+import { linkStatus, startLink } from "./telegram-link.js";
 import {
   getKeepAliveStatus, triggerPing, updateKeepAliveConfig,
 } from "./keepalive.js";
@@ -53,6 +54,12 @@ export const api = new Proxy(rawApi, {
 });
 const bad = (res, code, error) => res.status(code).json({ error });
 
+/** Whether new people can join: "open", "invite" (a code is needed) or "closed". */
+function signupMode() {
+  if (cfg.inviteCode) return "invite";
+  return process.env.NODE_ENV === "production" && !cfg.allowSignup ? "closed" : "open";
+}
+
 function checkInviteAccess(req, res) {
   if (cfg.inviteCode) {
     const given = typeof req.body?.inviteCode === "string" ? req.body.inviteCode.trim() : "";
@@ -64,7 +71,7 @@ function checkInviteAccess(req, res) {
     }
     return true;
   }
-  if (process.env.NODE_ENV === "production" && !cfg.allowSignup) {
+  if (signupMode() === "closed") {
     bad(res, 403, "Sign-up is disabled");
     return false;
   }
@@ -140,6 +147,7 @@ api.get("/public-status", async (_req, res) => {
   res.json({
     users: userCount,
     botUsername: tg.botUsername || cfg.botUsername || "Telemoon2bot",
+    signup: signupMode(),
     telegram: tg.ready ? "connected" : "offline",
     clientConnected: Boolean(tg.client),
     mode: tg.mode,
@@ -379,6 +387,19 @@ api.post("/user/channel", requireAdmin, async (req, res) => {
     const code = e.status || (/offline/i.test(e.message) ? 503 : 400);
     bad(res, code, e.errorMessage || e.message);
   }
+});
+
+// Connecting through the bot is open to everyone: Telegram proves the channel is theirs.
+const tgLinkLimiter = rateLimitByIp({ name: "tg-link", max: 20, windowMs: 60_000 });
+api.post("/tg/link", tgLinkLimiter, auth, async (req, res) => {
+  try {
+    res.status(201).json(await startLink(req.user.id));
+  } catch (e) {
+    bad(res, e.status || 500, e.status ? e.message : "Could not start connecting");
+  }
+});
+api.get("/tg/link", auth, async (req, res) => {
+  res.set("Cache-Control", "no-store").json(await linkStatus(req.user.id));
 });
 
 api.post("/tg/connect", requireAdmin, async (req, res) => {

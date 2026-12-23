@@ -326,6 +326,20 @@ const tgEntitySchema = new mongoose.Schema({
   updated_at: { type: Number, required: true },
 });
 
+// One "Connect Telegram" attempt: a one-time code, who used it, and which channel they picked.
+const tgLinkSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  code_hash: { type: String, required: true, unique: true },
+  user_id: { type: String, required: true, index: true },
+  tg_uid: { type: String, default: null, index: true },
+  state: { type: String, enum: ["waiting", "started", "linking", "done"], default: "waiting" },
+  error: { type: String, default: null },
+  channel_id: { type: String, default: null },
+  channel_title: { type: String, default: null },
+  created_at: { type: Number, required: true },
+  expires_at: { type: Date, required: true, expires: 0 },
+});
+
 const counterSchema = new mongoose.Schema({
   _id: { type: String, required: true },
   seq: { type: Number, default: 0 },
@@ -352,6 +366,7 @@ export const UploadSessionPart = mongoose.model("UploadSessionPart", uploadSessi
 export const VideoJob = mongoose.model("VideoJob", videoJobSchema);
 export const DropLink = mongoose.model("DropLink", dropLinkSchema);
 export const TgEntity = mongoose.model("TgEntity", tgEntitySchema);
+export const TgLink = mongoose.model("TgLink", tgLinkSchema);
 export const Counter = mongoose.model("Counter", counterSchema);
 
 // Mongoose builds indexes in the background and keeps quiet when MongoDB refuses one.

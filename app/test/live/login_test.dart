@@ -13,13 +13,14 @@ void main() {
     expect((await api.fetchMe())!['handle'], handle);
 
     await expectLater(
-        api.login(handle, 'wrong-password'), throwsA(predicate((e) => '$e' == 'wrong password for @$handle')));
+        api.login(handle, 'wrong-password'), throwsA(predicate((e) => '$e' == 'Invalid handle or password')));
     expect(api.isAuthenticated, isTrue, reason: 'a failed attempt does not end the current session');
-    await expectLater(api.login('a', 'password1'), throwsA(isA<ApiException>()));
+    await expectLater(api.signUp('a', 'password1'), throwsA(isA<ApiException>()));
     await expectLater(api.login(handle, '123'), throwsA(isA<ApiException>()));
 
-    final fresh = await api.login('new_$handle', 'password1');
+    final fresh = await api.signUp('new_$handle', 'password1');
     expect(fresh['created'], isTrue);
+    await expectLater(api.login('nobody_$handle', 'password1'), throwsA(isA<ApiException>()));
     expect(api.hasChannel, isFalse);
     expect((await api.login(' @${handle.toUpperCase()} ', 'password1'))['created'], isNull);
 

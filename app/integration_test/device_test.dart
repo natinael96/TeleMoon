@@ -3,6 +3,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:integration_test/integration_test.dart';
@@ -41,15 +42,15 @@ void main() {
     await ApiService().clearToken();
     await ApiService().setBaseUrl(base);
     app.main();
-    await until(() => shows(find.text('Enter')), 'login screen');
+    await until(() => shows(find.text('Log in')), 'login screen');
 
     // A wrong password first, then the right one, through the real screen.
     await tester.enterText(find.byType(TextField).first, '@$handle');
     await tester.enterText(find.byType(TextField).last, 'wrong-password');
-    await tester.tap(find.text('Enter'));
-    await until(() => shows(find.text('wrong password for @$handle')), 'wrong password is explained');
+    await tester.tap(find.text('Log in'));
+    await until(() => shows(find.text('Invalid handle or password')), 'wrong password is explained');
     await tester.enterText(find.byType(TextField).last, 'password1');
-    await tester.tap(find.text('Enter'));
+    await tester.tap(find.text('Log in'));
     await until(() => shows(find.text('Upload')), 'drive screen');
 
     // Upload a file of several parts and see it appear.
@@ -159,8 +160,18 @@ void main() {
     await until(() => shows(find.text('Sign Out')), 'account menu');
     await tester.pump(const Duration(milliseconds: 500));
     await tester.tap(find.text('Sign Out'));
-    await until(() => shows(find.text('Enter')), 'back at login');
+    await until(() => shows(find.text('Log in')), 'back at login');
     await ApiService().init();
     expect(ApiService().isAuthenticated, isFalse);
+
+    // Hand a newer APK to Android's installer, the way "Update now" does. Someone (or a script) confirms it.
+    if (const String.fromEnvironment('UPDATE_APK') case final apk when apk.isNotEmpty) {
+      final dir = await Directory(p.join((await getTemporaryDirectory()).path, 'telemoon-update')).create();
+      final file = await File(apk).copy(p.join(dir.path, 'update.apk'));
+      debugPrint('CONFIRM THE UPDATE NOW');
+      expect(await const MethodChannel('telemoon/storage').invokeMethod<bool>('installApk', file.path), isTrue);
+      debugPrint('INSTALLER OPENED');
+      await tester.pump(const Duration(seconds: 1));
+    }
   });
 }

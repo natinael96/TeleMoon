@@ -13,6 +13,9 @@ import 'sync/sync_setup.dart';
 import 'upload_queue.dart';
 import 'widgets/drive_actions.dart';
 import 'widgets/track_folder.dart';
+import 'widgets/connect_telegram.dart';
+import 'widgets/update_banner.dart';
+import 'updater.dart';
 import 'widgets/sync_dialog.dart';
 import 'widgets/error_banner.dart';
 import 'widgets/server_config_dialog.dart';
@@ -58,6 +61,7 @@ void main() async {
   await ApiService().init();
   await ThemeController.instance.init();
   runApp(const TeleMoonApp());
+  Updater.instance.start();
 }
 
 final _navigator = GlobalKey<NavigatorState>();
@@ -98,7 +102,9 @@ class _TeleMoonAppState extends State<TeleMoonApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) SyncEngine.instance.onAppResumed();
+    if (state != AppLifecycleState.resumed) return;
+    SyncEngine.instance.onAppResumed();
+    Updater.instance.onAppResumed();
   }
 
   @override
@@ -248,35 +254,51 @@ class AuthScreen extends StatefulWidget {
 class _AuthScreenState extends State<AuthScreen> {
   final _handleController = TextEditingController();
   final _passController = TextEditingController();
+  final _repeatController = TextEditingController();
+  final _inviteController = TextEditingController();
   bool _loading = false;
+  bool _signingUp = false;
+  String _signupMode = 'open';
   late String? _error = widget.notice;
 
   @override
   void dispose() {
     _handleController.dispose();
     _passController.dispose();
+    _repeatController.dispose();
+    _inviteController.dispose();
     super.dispose();
   }
 
-  Future<void> _login() async {
+  Future<void> _switchTo({required bool signingUp}) async {
+    setState(() {
+      _signingUp = signingUp;
+      _error = null;
+    });
+    if (!signingUp) return;
+    final mode = await ApiService().signupMode();
+    if (mounted) setState(() => _signupMode = mode);
+  }
+
+  Future<void> _submit() async {
     if (_loading) return;
     if (_handleController.text.trim().isEmpty || _passController.text.isEmpty) {
       setState(() => _error = 'Please enter both handle and password.');
       return;
     }
+    if (_signingUp && _passController.text != _repeatController.text) {
+      setState(() => _error = 'The two passwords are not the same.');
+      return;
+    }
 
     setState(() { _loading = true; _error = null; });
     try {
-      final res = await ApiService().login(_handleController.text, _passController.text);
+      final res = _signingUp
+          ? await ApiService().signUp(_handleController.text, _passController.text, inviteCode: _inviteController.text)
+          : await ApiService().login(_handleController.text, _passController.text);
       if (!mounted) return;
 
       final user = res['user'];
-      if (res['created'] == true) {
-        // Unknown handles are claimed on the spot, so say so: it may have been a typo.
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('New account @${user['handle']} created.'), duration: const Duration(seconds: 6)),
-        );
-      }
       final channelId = user != null ? user['channel_id']?.toString() : null;
       if (channelId != null && channelId.trim().isNotEmpty) {
         Navigator.pushReplacement(
@@ -309,7 +331,9 @@ class _AuthScreenState extends State<AuthScreen> {
       body: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24.0),
-          child: Container(
+          child: Column(children: [
+          ConstrainedBox(constraints: const BoxConstraints(maxWidth: 444), child: const UpdateBanner()),
+          Container(
             constraints: const BoxConstraints(maxWidth: 420),
             padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 34),
             decoration: BoxDecoration(
@@ -360,7 +384,7 @@ class _AuthScreenState extends State<AuthScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Your Telegram storage, as a drive.',
+                  _signingUp ? 'Step 1 of 2: pick a name and password.\nNext you connect Telegram.' : 'Your Telegram storage, as a drive.',
                   textAlign: TextAlign.center,
                   style: theme.textTheme.bodyMedium?.copyWith(color: mutedColor),
                 ),
@@ -384,18 +408,51 @@ class _AuthScreenState extends State<AuthScreen> {
                   obscureText: true,
                   decoration: const InputDecoration(hintText: 'Password'),
                   style: GoogleFonts.jetBrainsMono(fontSize: 14),
-                  onSubmitted: (_) => _login(),
+                  onSubmitted: (_) => _signingUp ? null : _submit(),
                 ),
+                if (_signingUp) ...[
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: _repeatController,
+                    obscureText: true,
+                    decoration: const InputDecoration(hintText: 'Password again'),
+                    style: GoogleFonts.jetBrainsMono(fontSize: 14),
+                    onSubmitted: (_) => _submit(),
+                  ),
+                  if (_signupMode == 'invite') ...[
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _inviteController,
+                      autocorrect: false,
+                      decoration: const InputDecoration(hintText: 'Invite code'),
+                      style: GoogleFonts.jetBrainsMono(fontSize: 14),
+                    ),
+                  ],
+                  if (_signupMode == 'closed') ...[
+                    const SizedBox(height: 14),
+                    const Text('This server is not taking new accounts right now.', textAlign: TextAlign.center),
+                  ],
+                ],
                 if (_error != null) ...[
                   const SizedBox(height: 14),
                   ErrorBanner(error: _error!, onDismiss: () => setState(() => _error = null)),
                 ],
                 const SizedBox(height: 18),
                 ElevatedButton(
-                  onPressed: _loading ? null : _login,
+                  onPressed: _loading || (_signingUp && _signupMode == 'closed') ? null : _submit,
                   child: _loading
                       ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: isDark ? const Color(0xFF241D0E) : Colors.white))
-                      : const Text('Enter'),
+                      : Text(_signingUp ? 'Create account' : 'Log in'),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton(
+                  onPressed: _loading ? null : () => _switchTo(signingUp: !_signingUp),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: theme.colorScheme.onSurface,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                  ),
+                  child: Text(_signingUp ? 'I have an account' : 'Sign up'),
                 ),
                 const SizedBox(height: 18),
                 InkWell(
@@ -434,6 +491,7 @@ class _AuthScreenState extends State<AuthScreen> {
               ],
             ),
           ),
+          ]),
         ),
       ),
     );
@@ -544,6 +602,14 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
         }
       }
     }
+  }
+
+  bool get _mayPaste => ApiService().currentUser?['is_admin'] != false;
+
+  Future<void> _connected(String id, String title) async {
+    await ApiService().setUser({...?ApiService().currentUser, 'channel_id': id});
+    if (!mounted) return;
+    Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => DriveScreen(channelName: title)));
   }
 
   Future<void> _connectCustom() async {
@@ -791,39 +857,50 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
                     ),
                     const SizedBox(height: 22),
 
-                    // Manual connect fields
-                    TextField(
-                      controller: _linkController,
-                      decoration: InputDecoration(
-                        hintText: _serverMode == 'bot'
-                            ? '@channel  ·  -100...  ·  t.me/c/...'
-                            : 'https://t.me/+...  ·  https://t.me/c/...  ·  @channel',
-                        prefixIcon: Icon(Icons.link, color: mutedColor),
-                      ),
-                      style: GoogleFonts.jetBrainsMono(fontSize: 14),
-                      onSubmitted: (_) => _connectCustom(),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: _nameController,
-                      decoration: InputDecoration(
-                        hintText: 'Optional Label (e.g. Personal Cloud)',
-                        prefixIcon: Icon(Icons.label_outline, color: mutedColor),
-                      ),
-                      style: GoogleFonts.jetBrainsMono(fontSize: 14),
-                      onSubmitted: (_) => _connectCustom(),
-                    ),
-                    if (_error != null) ...[
-                      const SizedBox(height: 14),
-                      ErrorBanner(error: _error!, onDismiss: () => setState(() => _error = null)),
+                    if (_serverMode == 'bot') ...[
+                      ConnectTelegram(onConnected: _connected),
+                      const SizedBox(height: 22),
                     ],
-                    const SizedBox(height: 18),
-                    ElevatedButton(
-                      onPressed: _connecting ? null : _connectCustom,
-                      child: _connecting
-                          ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: isDark ? const Color(0xFF241D0E) : Colors.white))
-                          : const Text('Connect Channel'),
-                    ),
+
+                    // Pasting any channel is for the server's admins only
+                    if (_mayPaste) ...[
+                      if (_serverMode == 'bot') ...[
+                        Text('Admin: or paste a channel the bot is already in.', style: TextStyle(fontSize: 12, color: mutedColor)),
+                        const SizedBox(height: 10),
+                      ],
+                      TextField(
+                        controller: _linkController,
+                        decoration: InputDecoration(
+                          hintText: _serverMode == 'bot'
+                              ? '@channel  ·  -100...  ·  t.me/c/...'
+                              : 'https://t.me/+...  ·  https://t.me/c/...  ·  @channel',
+                          prefixIcon: Icon(Icons.link, color: mutedColor),
+                        ),
+                        style: GoogleFonts.jetBrainsMono(fontSize: 14),
+                        onSubmitted: (_) => _connectCustom(),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _nameController,
+                        decoration: InputDecoration(
+                          hintText: 'Optional Label (e.g. Personal Cloud)',
+                          prefixIcon: Icon(Icons.label_outline, color: mutedColor),
+                        ),
+                        style: GoogleFonts.jetBrainsMono(fontSize: 14),
+                        onSubmitted: (_) => _connectCustom(),
+                      ),
+                      if (_error != null) ...[
+                        const SizedBox(height: 14),
+                        ErrorBanner(error: _error!, onDismiss: () => setState(() => _error = null)),
+                      ],
+                      const SizedBox(height: 18),
+                      ElevatedButton(
+                        onPressed: _connecting ? null : _connectCustom,
+                        child: _connecting
+                            ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: isDark ? const Color(0xFF241D0E) : Colors.white))
+                            : const Text('Connect Channel'),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -831,6 +908,7 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
               const SizedBox(height: 24),
 
               // Available Telegram dialogs
+              if (_mayPaste && _serverMode != 'bot' || _serverOffline)
               Container(
                 constraints: const BoxConstraints(maxWidth: 680),
                 padding: const EdgeInsets.all(22),
@@ -894,45 +972,6 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
                                 style: GoogleFonts.jetBrainsMono(fontSize: 12, color: mutedColor),
                               ),
                             ],
-                          ],
-                        ),
-                      ),
-                    ] else if (_serverMode == 'bot') ...[
-                      Container(
-                        padding: const EdgeInsets.all(16),
-                        decoration: BoxDecoration(
-                          color: isDark ? const Color(0xFF171C30) : const Color(0xFFF5EFE6),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: isDark ? const Color(0xFF262D4A) : const Color(0xFFE5DFD3)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Icon(Icons.smart_toy_outlined, size: 18, color: moonColor),
-                                const SizedBox(width: 8),
-                                Text(
-                                  'Bot Mode Active',
-                                  style: GoogleFonts.spaceGrotesk(
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 14,
-                                    color: isDark ? const Color(0xFFE9ECFA) : const Color(0xFF1C1917),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 10),
-                            Text(
-                              'Telegram bots cannot automatically list your account chats. To link your channel:',
-                              style: GoogleFonts.spaceGrotesk(fontSize: 13, color: mutedColor),
-                            ),
-                            const SizedBox(height: 10),
-                            _buildBotStep('1', 'Add your TeleMoon bot as an Admin to your Telegram channel.', isDark, moonColor),
-                            const SizedBox(height: 8),
-                            _buildBotStep('2', 'Paste the channel https://t.me/c/... link, @username, or ID (-100...) in the input box above.', isDark, moonColor),
-                            const SizedBox(height: 8),
-                            _buildBotStep('3', 'Click "Connect Channel".', isDark, moonColor),
                           ],
                         ),
                       ),
@@ -1074,42 +1113,6 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
           ),
         ),
       ),
-    );
-  }
-
-  Widget _buildBotStep(String step, String text, bool isDark, Color moonColor) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Container(
-          width: 20,
-          height: 20,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: moonColor.withValues(alpha: 0.15),
-            shape: BoxShape.circle,
-          ),
-          child: Text(
-            step,
-            style: TextStyle(
-              color: moonColor,
-              fontSize: 11,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            text,
-            style: GoogleFonts.spaceGrotesk(
-              fontSize: 13,
-              height: 1.4,
-              color: isDark ? const Color(0xFFE9ECFA) : const Color(0xFF1C1917),
-            ),
-          ),
-        ),
-      ],
     );
   }
 }
@@ -1393,6 +1396,8 @@ class _DriveScreenState extends State<DriveScreen> {
                 } else if (mounted) {
                   setState(() {});
                 }
+              } else if (value == 'updates') {
+                await showUpdateCheck(context);
               } else if (value == 'logout') {
                 await signOut();
               }
@@ -1451,6 +1456,16 @@ class _DriveScreenState extends State<DriveScreen> {
                 ),
               ),
               PopupMenuItem<String>(
+                value: 'updates',
+                child: Row(
+                  children: [
+                    Icon(Icons.system_update_alt, size: 18, color: mutedColor),
+                    const SizedBox(width: 10),
+                    const Text('Check for updates'),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
                 value: 'logout',
                 child: Row(
                   children: [
@@ -1467,7 +1482,8 @@ class _DriveScreenState extends State<DriveScreen> {
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // BREADCRUMB BAR & "TRACK THIS FOLDER" ACTION
+          const UpdateBanner(),
+          // BREADCRUMB BAR & "TRACK A FOLDER" ACTION
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
             decoration: BoxDecoration(
