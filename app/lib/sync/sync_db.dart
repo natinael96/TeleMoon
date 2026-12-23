@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart' show databaseFactorySqflitePlugin;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'models.dart';
 
@@ -10,12 +11,16 @@ class SyncDB {
   SyncDB._internal();
 
   Database? _db;
+  Future<Database>? _opening;
   String? _customDbPath;
 
   Future<Database> get db async {
     if (_db != null) return _db!;
-    _db = await _init();
-    return _db!;
+    try {
+      return _db = await (_opening ??= _init());
+    } finally {
+      _opening = null;
+    }
   }
 
   void setDbForTesting(Database? testDb) {
@@ -38,6 +43,8 @@ class SyncDB {
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       sqfliteFfiInit();
       databaseFactory = databaseFactoryFfi;
+    } else {
+      databaseFactoryOrNull ??= databaseFactorySqflitePlugin;
     }
   }
 
@@ -60,8 +67,9 @@ class SyncDB {
       dbPath,
       version: 1,
       onConfigure: (d) async {
-        await d.execute('PRAGMA journal_mode = WAL;');
-        await d.execute('PRAGMA busy_timeout = 5000;');
+        // These return a row, and Android refuses such statements in execute().
+        await d.rawQuery('PRAGMA journal_mode = WAL');
+        await d.rawQuery('PRAGMA busy_timeout = 5000');
       },
       onCreate: (d, v) async {
         await d.execute('''
@@ -162,19 +170,6 @@ class SyncDB {
     await setKv('excluded_paths', jsonEncode(paths));
   }
 
-  Future<void> setEntriesExcludedByPrefix(String prefix, bool excluded) async {
-    final d = await db;
-    final normalized = prefix.replaceAll(r'\', '/').toLowerCase();
-    final val = excluded ? 1 : 0;
-    await d.rawUpdate('''
-      UPDATE entries 
-      SET excluded = ? 
-      WHERE LOWER(local_rel_path) = ? 
-         OR LOWER(local_rel_path) LIKE ? 
-         OR LOWER(remote_name) = ?
-    ''', [val, normalized, '$normalized/%', normalized]);
-  }
-
   Future<List<SyncEntry>> getAllEntries() async {
     final d = await db;
     final rows = await d.query('entries');
@@ -213,6 +208,64 @@ class SyncDB {
   Future<void> deleteEntry(int entryId) async {
     final d = await db;
     await d.delete('entries', where: 'entry_id = ?', whereArgs: [entryId]);
+  }
+
+  /// Writes [entries] (and [kv]) in one transaction, so a crash cannot leave the cursor ahead of the
+  /// entries. Paths are cleared first because entries may be swapping them.
+  Future<void> saveAll(Iterable<SyncEntry> entries, {Map<String, String> kv = const {}}) async {
+    final d = await db;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final added = <SyncEntry>[];
+    final ids = <int>[];
+    await d.transaction((t) async {
+      final list = entries.toList();
+      final clear = t.batch();
+      for (final e in list) {
+        if (e.entryId != null) {
+          clear.update('entries', {'local_rel_path': null}, where: 'entry_id = ?', whereArgs: [e.entryId]);
+        }
+      }
+      await clear.commit(noResult: true);
+      final batch = t.batch();
+      for (final e in list) {
+        final map = _entryToMap(e)..['updated_at'] = now;
+        if (e.entryId != null) {
+          batch.update('entries', map, where: 'entry_id = ?', whereArgs: [e.entryId]);
+        } else {
+          ids.add(await t.insert('entries', map..['local_rel_path'] = null));
+          added.add(e);
+          batch.update('entries', {'local_rel_path': e.localRelPath}, where: 'entry_id = ?', whereArgs: [ids.last]);
+        }
+      }
+      for (final item in kv.entries) {
+        batch.insert('kv', {'key': item.key, 'value': item.value}, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await batch.commit(noResult: true);
+    });
+    for (var i = 0; i < added.length; i++) {
+      added[i].entryId = ids[i];
+    }
+  }
+
+  Future<void> deleteEntries(Iterable<int> ids) async {
+    final batch = (await db).batch();
+    for (final id in ids) {
+      batch.delete('entries', where: 'entry_id = ?', whereArgs: [id]);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Forgets what was synced. Files on disk and on the drive are not touched.
+  Future<void> forgetSyncState({bool trackingRules = false}) async {
+    final d = await db;
+    await d.transaction((t) async {
+      await t.delete('entries');
+      await t.delete('pending_ops');
+      await t.delete('kv', where: "key = 'last_cursor'");
+      if (trackingRules) {
+        await t.delete('kv', where: "key IN ('tracked_paths', 'excluded_paths', 'selective_sync_mode')");
+      }
+    });
   }
 
   Future<void> clearAll() async {

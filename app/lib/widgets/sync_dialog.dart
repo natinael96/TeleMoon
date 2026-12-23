@@ -1,10 +1,11 @@
 import 'dart:io';
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import '../api_service.dart';
 import '../sync/sync_engine.dart';
+import '../sync/sync_setup.dart';
 
 class SyncDialog extends StatefulWidget {
   const SyncDialog({super.key});
@@ -19,6 +20,7 @@ class _SyncDialogState extends State<SyncDialog> {
 
   List<Map<String, dynamic>> _availableFolders = [];
   bool _loadingFolders = false;
+  String? _pathError;
 
   @override
   void initState() {
@@ -28,38 +30,9 @@ class _SyncDialogState extends State<SyncDialog> {
   }
 
   Future<void> _loadSyncPath() async {
-    final engine = SyncEngine.instance;
-    String currentPath = engine.state.value.syncRoot ?? '';
-
-    if (currentPath.isEmpty) {
-      try {
-        if (Platform.isWindows) {
-          final userProfile = Platform.environment['USERPROFILE'] ?? 'C:\\Users\\Public';
-          currentPath = p.join(userProfile, 'TeleMoon');
-        } else {
-          final docDir = await getApplicationDocumentsDirectory();
-          currentPath = p.join(docDir.path, 'TeleMoon');
-        }
-      } catch (_) {
-        currentPath = p.join(Directory.current.path, 'TeleMoon');
-      }
-    }
-
-    _pathController.text = currentPath;
-
-    // Configure engine if not yet configured
-    if (ApiService().isAuthenticated && ApiService().token != null) {
-      engine.configure(
-        baseUrl: ApiService().baseUrl,
-        token: ApiService().token!,
-        deviceId: 'telemoon_${Platform.operatingSystem}',
-        syncRoot: Directory(currentPath),
-      );
-    }
-
-    if (mounted) {
-      setState(() {});
-    }
+    await setUpSync();
+    final path = SyncEngine.instance.state.value.syncRoot ?? await syncFolderPath();
+    if (mounted) setState(() => _pathController.text = path);
   }
 
   Future<void> _loadAvailableFolders() async {
@@ -133,25 +106,25 @@ class _SyncDialogState extends State<SyncDialog> {
     }
   }
 
+  Future<void> _browseFolder() async {
+    final path = await getDirectoryPath(confirmButtonText: 'Sync here');
+    if (path == null || !mounted) return;
+    _pathController.text = path;
+    await _applyFolder();
+  }
+
   Future<void> _applyFolder() async {
     final path = _pathController.text.trim();
     if (path.isEmpty) return;
 
-    final dir = Directory(path);
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
+    try {
+      await Directory(path).create(recursive: true);
+    } on FileSystemException catch (e) {
+      if (mounted) setState(() => _pathError = 'Cannot use this folder: ${e.osError?.message ?? e.message}');
+      return;
     }
-
-    if (ApiService().isAuthenticated && ApiService().token != null) {
-      SyncEngine.instance.configure(
-        baseUrl: ApiService().baseUrl,
-        token: ApiService().token!,
-        deviceId: 'telemoon_${Platform.operatingSystem}',
-        syncRoot: dir,
-      );
-      await SyncEngine.instance.sync();
-    }
-
+    if (mounted) setState(() => _pathError = null);
+    await chooseSyncFolder(path);
     _loadAvailableFolders();
 
     if (mounted) {
@@ -233,8 +206,9 @@ class _SyncDialogState extends State<SyncDialog> {
                         size: 26,
                       ),
                       const SizedBox(width: 12),
-                      Text('Drive Sync & Tracking', style: theme.textTheme.titleLarge?.copyWith(fontSize: 18)),
-                      const Spacer(),
+                      Expanded(
+                        child: Text('Drive Sync & Tracking', style: theme.textTheme.titleLarge?.copyWith(fontSize: 18)),
+                      ),
                       IconButton(
                         icon: Icon(Icons.close, color: mutedColor),
                         onPressed: () => Navigator.of(context).pop(),
@@ -255,6 +229,7 @@ class _SyncDialogState extends State<SyncDialog> {
                       Expanded(
                         child: TextField(
                           controller: _pathController,
+                          readOnly: !canChooseSyncFolder,
                           style: GoogleFonts.jetBrainsMono(fontSize: 13, color: textColor),
                           decoration: const InputDecoration(
                             hintText: 'C:\\Users\\...\\TeleMoon',
@@ -263,15 +238,49 @@ class _SyncDialogState extends State<SyncDialog> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 10),
-                      ElevatedButton(
-                        onPressed: isSyncing ? null : _applyFolder,
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                      if (canChooseSyncFolder) ...[
+                        const SizedBox(width: 4),
+                        IconButton(
+                          tooltip: 'Choose a folder',
+                          icon: Icon(Icons.folder_open, color: mutedColor, size: 20),
+                          onPressed: isSyncing ? null : _browseFolder,
                         ),
-                        child: const Text('Set Path', style: TextStyle(fontSize: 13)),
+                        OutlinedButton(
+                          onPressed: isSyncing ? null : _applyFolder,
+                          child: const Text('Set', style: TextStyle(fontSize: 13)),
+                        ),
+                      ],
+                    ],
+                  ),
+                  if (_pathError != null) ...[
+                    const SizedBox(height: 6),
+                    Text(_pathError!, style: TextStyle(fontSize: 12, color: theme.colorScheme.error)),
+                  ],
+                  if (Platform.isAndroid || Platform.isIOS) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      Platform.isIOS
+                          ? 'You can find this folder in the Files app, under TeleMoon.'
+                          : 'Removing the app also removes this folder. Your drive keeps everything.',
+                      style: TextStyle(fontSize: 11, color: mutedColor),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Keep in sync', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: textColor)),
+                            Text(
+                              'Syncs by itself while TeleMoon is open. Everything tracked is copied to this device.',
+                              style: TextStyle(fontSize: 11, color: mutedColor),
+                            ),
+                          ],
+                        ),
                       ),
+                      Switch(value: state.autoSync, onChanged: (v) => SyncEngine.instance.setAutoSync(v)),
                     ],
                   ),
 
@@ -534,6 +543,17 @@ class _SyncDialogState extends State<SyncDialog> {
                       ],
                     ),
                   ),
+
+                  if (state.problems.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    for (final problem in state.problems.take(5))
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Text(problem, style: GoogleFonts.jetBrainsMono(fontSize: 11, color: theme.colorScheme.error)),
+                      ),
+                    if (state.problems.length > 5)
+                      Text('and ${state.problems.length - 5} more', style: TextStyle(fontSize: 11, color: mutedColor)),
+                  ],
 
                   if (state.conflicts.isNotEmpty) ...[
                     const SizedBox(height: 16),

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -7,6 +9,9 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'database_helper.dart';
 import 'api_service.dart';
 import 'sync/sync_engine.dart';
+import 'sync/sync_setup.dart';
+import 'upload_queue.dart';
+import 'widgets/drive_actions.dart';
 import 'widgets/sync_dialog.dart';
 import 'widgets/error_banner.dart';
 import 'widgets/server_config_dialog.dart';
@@ -54,8 +59,46 @@ void main() async {
   runApp(const TeleMoonApp());
 }
 
-class TeleMoonApp extends StatelessWidget {
+final _navigator = GlobalKey<NavigatorState>();
+
+/// Ends the session on this device: nothing of it keeps running, and the app is back at the door.
+Future<void> signOut({String? notice}) async {
+  SyncEngine.instance.stop();
+  UploadQueue.instance.clear();
+  await ApiService().clearToken();
+  unawaited(_navigator.currentState?.pushAndRemoveUntil(
+    MaterialPageRoute(builder: (_) => AuthScreen(notice: notice)),
+    (_) => false,
+  ));
+}
+
+class TeleMoonApp extends StatefulWidget {
   const TeleMoonApp({super.key});
+
+  @override
+  State<TeleMoonApp> createState() => _TeleMoonAppState();
+}
+
+class _TeleMoonAppState extends State<TeleMoonApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    void expired() => signOut(notice: 'Your session has ended. Please sign in again.');
+    ApiService().onSessionExpired = expired;
+    SyncEngine.instance.onUnauthorized = expired;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) SyncEngine.instance.onAppResumed();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -74,6 +117,7 @@ class TeleMoonApp extends StatelessWidget {
         }
 
         return MaterialApp(
+          navigatorKey: _navigator,
           title: 'TeleMoon',
           debugShowCheckedModeBanner: false,
           themeMode: ThemeController.instance.mode,
@@ -192,7 +236,9 @@ class TeleMoonApp extends StatelessWidget {
 // AUTH SCREEN
 // ---------------------------------------------------------
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key});
+  /// Why the user is here again, for example because the session ended.
+  final String? notice;
+  const AuthScreen({super.key, this.notice});
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
@@ -202,9 +248,17 @@ class _AuthScreenState extends State<AuthScreen> {
   final _handleController = TextEditingController();
   final _passController = TextEditingController();
   bool _loading = false;
-  String? _error;
+  late String? _error = widget.notice;
+
+  @override
+  void dispose() {
+    _handleController.dispose();
+    _passController.dispose();
+    super.dispose();
+  }
 
   Future<void> _login() async {
+    if (_loading) return;
     if (_handleController.text.trim().isEmpty || _passController.text.isEmpty) {
       setState(() => _error = 'Please enter both handle and password.');
       return;
@@ -216,6 +270,12 @@ class _AuthScreenState extends State<AuthScreen> {
       if (!mounted) return;
 
       final user = res['user'];
+      if (res['created'] == true) {
+        // Unknown handles are claimed on the spot, so say so: it may have been a typo.
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('New account @${user['handle']} created.'), duration: const Duration(seconds: 6)),
+        );
+      }
       final channelId = user != null ? user['channel_id']?.toString() : null;
       if (channelId != null && channelId.trim().isNotEmpty) {
         Navigator.pushReplacement(
@@ -231,7 +291,7 @@ class _AuthScreenState extends State<AuthScreen> {
         );
       }
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -306,6 +366,10 @@ class _AuthScreenState extends State<AuthScreen> {
                 const SizedBox(height: 24),
                 TextField(
                   controller: _handleController,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  textCapitalization: TextCapitalization.none,
+                  textInputAction: TextInputAction.next,
                   decoration: InputDecoration(
                     hintText: 'moonfriend',
                     prefixText: '@ ',
@@ -509,7 +573,7 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
         MaterialPageRoute(builder: (_) => DriveScreen(channelName: assignedTitle)),
       );
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _connecting = false);
     }
@@ -539,7 +603,7 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
         MaterialPageRoute(builder: (_) => DriveScreen(channelName: channelTitle)),
       );
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _connecting = false);
     }
@@ -562,7 +626,7 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
         MaterialPageRoute(builder: (_) => DriveScreen(channelName: name)),
       );
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _connecting = false);
     }
@@ -1081,40 +1145,48 @@ class _DriveScreenState extends State<DriveScreen> {
     super.initState();
     _folderStack.add({'id': 'root', 'name': widget.channelName});
     _fetchDrive();
-    _initSyncEngine();
+    unawaited(setUpSync());
+    UploadQueue.instance.onStored = _onStored;
   }
 
-  void _initSyncEngine() {
-    final engine = SyncEngine.instance;
-    engine.loadTrackingRules();
-    if (ApiService().isAuthenticated && ApiService().token != null) {
-      final userProfile = Platform.environment['USERPROFILE'] ?? 'C:\\Users\\Public';
-      final defaultRoot = Directory('$userProfile\\TeleMoon');
-      engine.configure(
-        baseUrl: ApiService().baseUrl,
-        token: ApiService().token!,
-        deviceId: 'telemoon_${Platform.operatingSystem}',
-        syncRoot: defaultRoot,
-      );
-    }
+  @override
+  void dispose() {
+    if (UploadQueue.instance.onStored == _onStored) UploadQueue.instance.onStored = null;
+    super.dispose();
   }
 
-  Future<void> _fetchDrive() async {
+  void _onStored(String folderId) {
+    if (mounted && folderId == _currentFolderId) _fetchDrive(quiet: true);
+  }
+
+  Future<void> _pickAndUpload() async {
+    final folderId = _currentFolderId; // the user may open another folder while choosing
+    final picked = await openFiles();
+    if (picked.isEmpty) return;
+    UploadQueue.instance.add(picked.map((x) => (file: File(x.path), name: x.name)), folderId);
+  }
+
+  Future<void> _newFolder() async {
+    if (await showNewFolderDialog(context, _currentFolderId)) await _fetchDrive(quiet: true);
+  }
+
+  Future<void> _fetchDrive({bool quiet = false}) async {
+    final folderId = _currentFolderId;
     setState(() {
-      _loading = true;
+      _loading = !quiet;
       _error = null;
     });
 
     try {
-      final res = await ApiService().getChildren(_currentFolderId);
-      if (mounted) {
+      final res = await ApiService().getChildren(folderId);
+      if (mounted && folderId == _currentFolderId) {
         setState(() {
           _children = res['children'] ?? [];
           _loading = false;
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && folderId == _currentFolderId) {
         setState(() {
           _error = e.toString().replaceFirst('Exception: ', '');
           _loading = false;
@@ -1211,7 +1283,7 @@ class _DriveScreenState extends State<DriveScreen> {
     final userHandle = ApiService().handle ?? 'user';
     final userAvatarChar = userHandle.isNotEmpty ? userHandle[0].toUpperCase() : 'U';
 
-    final currentTrackingPath = _currentRelPath.isEmpty ? widget.channelName : _currentRelPath;
+    final currentTrackingPath = _currentRelPath;
     final isCurrentFolderTracked = _isFolderTracked(currentTrackingPath);
 
     final isCompact = MediaQuery.of(context).size.width < 560;
@@ -1310,13 +1382,13 @@ class _DriveScreenState extends State<DriveScreen> {
                 _goToStorageSettings();
               } else if (value == 'server') {
                 await showDialog(context: context, builder: (_) => const ServerConfigDialog());
-                if (mounted) setState(() {});
+                if (!ApiService().isAuthenticated) {
+                  await signOut(notice: 'Sign in to the new server.');
+                } else if (mounted) {
+                  setState(() {});
+                }
               } else if (value == 'logout') {
-                final nav = Navigator.of(context);
-                await ApiService().clearToken();
-                nav.pushReplacement(
-                  MaterialPageRoute(builder: (_) => const AuthScreen()),
-                );
+                await signOut();
               }
             },
             itemBuilder: (context) => [
@@ -1448,9 +1520,16 @@ class _DriveScreenState extends State<DriveScreen> {
                 ),
 
                 const SizedBox(width: 8),
+                IconButton(
+                  tooltip: 'New folder',
+                  icon: Icon(Icons.create_new_folder_outlined, size: 20, color: mutedColor),
+                  onPressed: _newFolder,
+                ),
 
-                // "TRACK THIS FOLDER" BUTTON
-                if (isCompact)
+                // "TRACK THIS FOLDER" BUTTON (the drive's top level has no path of its own)
+                if (currentTrackingPath.isEmpty)
+                  const SizedBox.shrink()
+                else if (isCompact)
                   IconButton(
                     tooltip: isCurrentFolderTracked ? 'Tracked for Sync (tap to untrack)' : 'Track this folder',
                     icon: Icon(
@@ -1543,7 +1622,7 @@ class _DriveScreenState extends State<DriveScreen> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'Use "Sync Settings" or "Track this folder" to mirror files.',
+                      'Upload something, or let sync bring your files here.',
                       style: GoogleFonts.spaceGrotesk(fontSize: 12, color: isDark ? const Color(0xFF6B749E) : const Color(0xFF9E9585)),
                     ),
                   ],
@@ -1553,7 +1632,7 @@ class _DriveScreenState extends State<DriveScreen> {
           else
             Expanded(
               child: GridView.builder(
-                padding: const EdgeInsets.all(22),
+                padding: const EdgeInsets.fromLTRB(22, 22, 22, 88), // the last row stays clear of Upload
                 gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                   maxCrossAxisExtent: 220,
                   crossAxisSpacing: 14,
@@ -1566,7 +1645,7 @@ class _DriveScreenState extends State<DriveScreen> {
                   final isFolder = node['type'] == 'folder';
                   final name = node['name'] as String? ?? 'Unknown';
                   final sizeBytes = node['size'] as num?;
-                  final sizeStr = sizeBytes != null ? '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB' : '';
+                  final sizeStr = sizeBytes != null ? formatSize(sizeBytes) : '';
 
                   final itemRelPath = _currentRelPath.isEmpty ? name : '$_currentRelPath/$name';
                   final isTracked = _isFolderTracked(itemRelPath);
@@ -1584,7 +1663,19 @@ class _DriveScreenState extends State<DriveScreen> {
             ),
         ],
       ),
-      bottomNavigationBar: Container(
+      floatingActionButton: FloatingActionButton.extended(
+        tooltip: 'Upload files to $_currentFolderName',
+        backgroundColor: moonColor,
+        foregroundColor: isDark ? const Color(0xFF241D0E) : Colors.white,
+        elevation: 0,
+        highlightElevation: 0,
+        onPressed: _pickAndUpload,
+        icon: const Icon(Icons.upload),
+        label: const Text('Upload'),
+      ),
+      bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [
+        const UploadsPanel(),
+        Container(
         height: 38,
         padding: const EdgeInsets.symmetric(horizontal: 22),
         decoration: BoxDecoration(
@@ -1657,7 +1748,8 @@ class _DriveScreenState extends State<DriveScreen> {
             ),
           ],
         ),
-      ),
+        ),
+      ]),
     );
   }
 
@@ -1682,17 +1774,7 @@ class _DriveScreenState extends State<DriveScreen> {
         if (isFolder) {
           _openFolder(node['id'] as String, name);
         } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'File: $name ($meta)',
-                style: TextStyle(color: isDark ? const Color(0xFFE9ECFA) : Colors.white),
-              ),
-              backgroundColor: isDark ? const Color(0xFF1D2340) : const Color(0xFF1C1917),
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            ),
-          );
+          showFileSheet(context, node);
         }
       },
       borderRadius: BorderRadius.circular(14),

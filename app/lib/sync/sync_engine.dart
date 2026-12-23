@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
+import '../chunked_upload.dart' show ChunkedUploadException, UploadCancelled;
 import 'models.dart';
 import 'planner.dart';
 import 'scanner.dart';
@@ -27,6 +30,12 @@ class SyncEngineState {
   final Set<String> excludedPaths;
   final bool selectiveSyncMode;
 
+  /// Whether the app syncs by itself while it is open.
+  final bool autoSync;
+
+  /// What could not be synced last time, one line per item.
+  final List<String> problems;
+
   SyncEngineState({
     this.status = SyncStatus.idle,
     this.message = 'Idle',
@@ -38,6 +47,8 @@ class SyncEngineState {
     this.trackedPaths = const {},
     this.excludedPaths = const {},
     this.selectiveSyncMode = false,
+    this.autoSync = false,
+    this.problems = const [],
   });
 
   SyncEngineState copyWith({
@@ -51,6 +62,8 @@ class SyncEngineState {
     Set<String>? trackedPaths,
     Set<String>? excludedPaths,
     bool? selectiveSyncMode,
+    bool? autoSync,
+    List<String>? problems,
   }) {
     return SyncEngineState(
       status: status ?? this.status,
@@ -63,8 +76,15 @@ class SyncEngineState {
       trackedPaths: trackedPaths ?? this.trackedPaths,
       excludedPaths: excludedPaths ?? this.excludedPaths,
       selectiveSyncMode: selectiveSyncMode ?? this.selectiveSyncMode,
+      autoSync: autoSync ?? this.autoSync,
+      problems: problems ?? this.problems,
     );
   }
+}
+
+/// The account, folder or server changed while a sync was running.
+class _Stopped implements Exception {
+  const _Stopped();
 }
 
 class SyncEngine {
@@ -76,8 +96,15 @@ class SyncEngine {
 
   SyncApiClient? _api;
   Directory? _syncRoot;
-  bool _isSyncing = false;
   Timer? _periodicTimer;
+
+  /// Called when the server no longer accepts the session.
+  VoidCallback? onUnauthorized;
+
+  /// Goes up whenever the engine is pointed somewhere else; a running sync then stops.
+  int _generation = 0;
+  Future<void>? _running;
+  Future<void> _ready = Future.value();
 
   Set<String> _trackedPaths = {};
   Set<String> _excludedPaths = {};
@@ -86,14 +113,26 @@ class SyncEngine {
   Set<String> get trackedPaths => Set.unmodifiable(_trackedPaths);
   Set<String> get excludedPaths => Set.unmodifiable(_excludedPaths);
   bool get selectiveSyncMode => _selectiveSyncMode;
+  bool get isConfigured => _api != null && _syncRoot != null;
+
+  // ------------------------------------------------------------ tracking rules
 
   Future<void> loadTrackingRules() async {
-    final tr = await _db.getTrackedPaths();
-    final ex = await _db.getExcludedPaths();
-    final sel = (await _db.getKv('selective_sync_mode')) == '1';
-    _trackedPaths = tr.toSet();
-    _excludedPaths = ex.toSet();
-    _selectiveSyncMode = sel;
+    await _ready;
+    await _readRules();
+  }
+
+  Future<void> _readRules() async {
+    _trackedPaths = (await _db.getTrackedPaths()).toSet();
+    _excludedPaths = (await _db.getExcludedPaths()).toSet();
+    _selectiveSyncMode = (await _db.getKv('selective_sync_mode')) == '1';
+    state.value = state.value.copyWith(autoSync: (await _db.getKv('auto_sync')) == '1');
+    _updateTrackingState();
+  }
+
+  Future<void> _saveRules() async {
+    await _db.saveTrackedPaths(_trackedPaths.toList());
+    await _db.saveExcludedPaths(_excludedPaths.toList());
     _updateTrackingState();
   }
 
@@ -105,482 +144,827 @@ class SyncEngine {
     );
   }
 
+  static String _norm(String path) =>
+      path.replaceAll('\\', '/').trim().replaceAll(RegExp(r'^/+|/+$'), '').toLowerCase();
+
+  /// The closest rule wins, so one file can be tracked inside an untracked folder and the other way round.
   bool isTracked(String pathOrName) {
-    final norm = pathOrName.replaceAll('\\', '/').toLowerCase().trim();
+    final norm = _norm(pathOrName);
     if (norm.isEmpty) return true;
 
-    // Direct exclude or parent folder excluded
-    for (final ex in _excludedPaths) {
-      final exNorm = ex.toLowerCase();
-      if (norm == exNorm || norm.startsWith('$exNorm/')) {
-        return false;
+    int closest(Set<String> rules) {
+      var best = -1;
+      for (final rule in rules) {
+        final r = _norm(rule);
+        if ((norm == r || norm.startsWith('$r/')) && r.length > best) best = r.length;
       }
+      return best;
     }
 
-    if (!_selectiveSyncMode) {
-      // Standard mode: sync all unless excluded
-      return true;
-    }
-
-    // Selective sync mode: must match or be inside a tracked path
-    for (final tr in _trackedPaths) {
-      final trNorm = tr.toLowerCase();
-      if (norm == trNorm || norm.startsWith('$trNorm/') || trNorm.startsWith('$norm/')) {
-        return true;
-      }
-    }
-    return false;
+    final tracked = closest(_trackedPaths);
+    final excluded = closest(_excludedPaths);
+    if (tracked >= 0 || excluded >= 0) return tracked > excluded;
+    if (!_selectiveSyncMode) return true;
+    // Folders on the way to a tracked item are needed to hold it.
+    return _trackedPaths.any((t) => _norm(t).startsWith('$norm/'));
   }
 
-  Future<void> trackPath(String pathOrName) async {
-    final norm = pathOrName.replaceAll('\\', '/').trim();
+  Future<void> trackPath(String pathOrName) => _setRule(pathOrName, tracked: true);
+  Future<void> untrackPath(String pathOrName) => _setRule(pathOrName, tracked: false);
+
+  Future<void> _setRule(String pathOrName, {required bool tracked}) async {
+    await _ready;
+    final norm = _norm(pathOrName);
     if (norm.isEmpty) return;
-    _excludedPaths.removeWhere((e) => e.toLowerCase() == norm.toLowerCase());
-    _trackedPaths.add(norm);
-    await _db.saveTrackedPaths(_trackedPaths.toList());
-    await _db.saveExcludedPaths(_excludedPaths.toList());
-    await _db.setEntriesExcludedByPrefix(norm, false);
-    _updateTrackingState();
+    _trackedPaths.removeWhere((e) => _norm(e) == norm);
+    _excludedPaths.removeWhere((e) => _norm(e) == norm);
+    (tracked ? _trackedPaths : _excludedPaths)
+        .add(pathOrName.replaceAll('\\', '/').trim().replaceAll(RegExp(r'^/+|/+$'), ''));
+    await _saveRules();
   }
 
-  Future<void> untrackPath(String pathOrName) async {
-    final norm = pathOrName.replaceAll('\\', '/').trim();
-    if (norm.isEmpty) return;
-    _trackedPaths.removeWhere((e) => e.toLowerCase() == norm.toLowerCase());
-    _excludedPaths.add(norm);
-    await _db.saveTrackedPaths(_trackedPaths.toList());
-    await _db.saveExcludedPaths(_excludedPaths.toList());
-    await _db.setEntriesExcludedByPrefix(norm, true);
-    _updateTrackingState();
-  }
-
-  Future<void> toggleTracking(String pathOrName) async {
-    if (isTracked(pathOrName)) {
-      await untrackPath(pathOrName);
-    } else {
-      await trackPath(pathOrName);
-    }
-  }
+  Future<void> toggleTracking(String pathOrName) =>
+      isTracked(pathOrName) ? untrackPath(pathOrName) : trackPath(pathOrName);
 
   Future<void> setSelectiveSyncMode(bool enabled) async {
+    await _ready;
     _selectiveSyncMode = enabled;
     await _db.setKv('selective_sync_mode', enabled ? '1' : '0');
     _updateTrackingState();
   }
 
+  /// Rules are paths, so they follow when the item is renamed or moved on the drive.
+  bool _renameRules(String from, String to) {
+    final old = from.toLowerCase();
+    var changed = false;
+    Set<String> apply(Set<String> rules) => rules.map((r) {
+          final n = _norm(r);
+          if (n != old && !n.startsWith('$old/')) return r;
+          changed = true;
+          return to + r.substring(old.length);
+        }).toSet();
+    _trackedPaths = apply(_trackedPaths);
+    _excludedPaths = apply(_excludedPaths);
+    return changed;
+  }
 
+  // ------------------------------------------------------------ setup
+
+  /// Points the engine at a server, account and folder. Calling it again with the same values is free.
   void configure({
     required String baseUrl,
     required String token,
     required String deviceId,
     required Directory syncRoot,
   }) {
+    final root = p.normalize(p.absolute(syncRoot.path));
+    if (_api?.baseUrl == baseUrl && _api?.token == token && _syncRoot?.path == root) return;
+    _generation++;
     _api = SyncApiClient(baseUrl: baseUrl, token: token, deviceId: deviceId);
-    _syncRoot = syncRoot;
-    state.value = state.value.copyWith(syncRoot: syncRoot.path);
-    loadTrackingRules();
+    _syncRoot = Directory(root);
+    state.value = state.value.copyWith(
+      syncRoot: root, status: SyncStatus.idle, message: 'Ready', conflicts: const [], problems: const []);
+    _ready = _openScope(_ready, _running, '$baseUrl|${_accountId(token)}', root);
+    unawaited(_ready.then((_) => _updateTimer(), onError: (_) {}));
   }
 
-  void startPeriodicSync({Duration interval = const Duration(seconds: 30)}) {
-    _periodicTimer?.cancel();
-    _periodicTimer = Timer.periodic(interval, (_) => sync());
-  }
-
-  void stopPeriodicSync() {
+  /// Signing out: stop, and stop using the old session.
+  void stop() {
+    _generation++;
+    _api = null;
     _periodicTimer?.cancel();
     _periodicTimer = null;
+    state.value = state.value.copyWith(status: SyncStatus.idle, message: 'Idle', problems: const []);
   }
 
-  Future<void> sync() async {
-    if (_isSyncing) return;
-    if (_api == null || _syncRoot == null) return;
-
-    if (!await _syncRoot!.exists()) {
-      await _syncRoot!.create(recursive: true);
-    }
-
-    _isSyncing = true;
-    state.value = state.value.copyWith(
-      status: SyncStatus.syncing,
-      message: 'Checking for changes...',
-      completedOps: 0,
-      totalOps: 0,
-    );
-
+  /// What is on this device only means something for one account and one folder. When either changes, the
+  /// old notes must go first: otherwise every file missing from the new folder looks deleted by the user.
+  Future<void> _openScope(Future<void> previous, Future<void>? running, String account, String root) async {
     try {
-      // 1. Remote Delta Pull
-      state.value = state.value.copyWith(message: 'Pulling remote changes...');
-      await _pullRemoteChanges();
+      await previous;
+    } catch (_) {}
+    await running;
+    final oldAccount = await _db.getKv('scope_account');
+    final oldRoot = await _db.getKv('scope_root');
+    if (oldAccount != account || oldRoot != root) {
+      await _db.forgetSyncState(trackingRules: oldAccount != null && oldAccount != account);
+      await _db.setKv('scope_account', account);
+      await _db.setKv('scope_root', root);
+    }
+    await _readRules();
+  }
 
-      // 2. Local Filesystem Scan
-      state.value = state.value.copyWith(message: 'Scanning local files...');
-      final scanned = await LocalScanner.scan(_syncRoot!);
-      await _mergeLocalScan(scanned);
+  static String _accountId(String token) {
+    try {
+      final payload = utf8.decode(base64Url.decode(base64Url.normalize(token.split('.')[1])));
+      return (jsonDecode(payload) as Map)['id'].toString();
+    } catch (_) {
+      return token;
+    }
+  }
 
-      // 3. Planner
-      final entries = await _db.getAllEntries();
-      final ops = Planner.plan(entries, deviceName: Platform.localHostname);
+  /// Turns syncing by itself on or off. Off by default: it may bring a whole drive onto this device.
+  Future<void> setAutoSync(bool on) async {
+    await _ready;
+    await _db.setKv('auto_sync', on ? '1' : '0');
+    state.value = state.value.copyWith(autoSync: on);
+    _updateTimer();
+  }
 
-      // 4. Execution
-      if (ops.isNotEmpty) {
-        state.value = state.value.copyWith(
-          message: 'Executing sync operations...',
-          totalOps: ops.length,
-          completedOps: 0,
-        );
+  void _updateTimer() {
+    _periodicTimer?.cancel();
+    _periodicTimer = null;
+    if (!state.value.autoSync || !isConfigured) return;
+    _periodicTimer = Timer.periodic(const Duration(seconds: 30), (_) => sync());
+    unawaited(sync());
+  }
 
-        for (int i = 0; i < ops.length; i++) {
-          final op = ops[i];
-          state.value = state.value.copyWith(
-            message: 'Syncing: ${op.kind.name} (${i + 1}/${ops.length})',
-            completedOps: i,
-          );
-          await _executeOp(op);
-        }
-      }
+  /// Phones pause timers in the background, so catch up when the app is opened again.
+  void onAppResumed() {
+    if (state.value.autoSync && isConfigured) unawaited(sync());
+  }
 
-      state.value = state.value.copyWith(
-        status: SyncStatus.idle,
-        message: 'All files up to date',
-        completedOps: ops.length,
-        totalOps: ops.length,
+  // ------------------------------------------------------------ one sync
+
+  /// Runs one sync. A call during a running sync waits for that one.
+  Future<void> sync() => _running ??= _sync().whenComplete(() => _running = null);
+
+  Future<void> _sync() async {
+    final api = _api;
+    final root = _syncRoot;
+    final generation = _generation;
+    if (api == null || root == null) return;
+    void show(SyncEngineState s) {
+      if (generation == _generation) state.value = s;
+    }
+
+    show(state.value.copyWith(
+        status: SyncStatus.syncing, message: 'Checking for changes...', completedOps: 0, totalOps: 0));
+    try {
+      await _ready;
+      final run = _SyncRun(this, api, root, generation);
+      await run.execute(show);
+      final n = run.problems.length;
+      show(state.value.copyWith(
+        status: n == 0 ? SyncStatus.idle : SyncStatus.error,
+        message: n == 0
+            ? 'All files up to date'
+            : '$n ${n == 1 ? 'item' : 'items'} could not sync. The rest is up to date.',
+        problems: run.problems,
         lastSyncTime: DateTime.now(),
-      );
-    } catch (e) {
-      state.value = state.value.copyWith(
-        status: SyncStatus.error,
-        message: 'Sync error: $e',
-      );
-    } finally {
-      _isSyncing = false;
-    }
-  }
-
-  Future<void> _pullRemoteChanges() async {
-    final rawCursor = await _db.getKv('last_cursor');
-    int cursor = int.tryParse(rawCursor ?? '0') ?? 0;
-
-    if (cursor == 0) {
-      // Initial sync via snapshot
-      String? after;
-      int snapshotCursor = 0;
-      bool hasMore = false;
-      do {
-        final snap = await _api!.fetchSnapshot(after: after);
-        snapshotCursor = snap['snapshotCursor'] as int? ?? 0;
-        final nodes = snap['nodes'] as List<dynamic>? ?? [];
-        for (final node in nodes) {
-          final m = node as Map<String, dynamic>;
-          await _applyRemoteNode(m);
-        }
-        hasMore = snap['hasMore'] == true && nodes.isNotEmpty;
-        final nextAfter = snap['nextAfter'] as String?;
-        if (nextAfter != null && nextAfter.isNotEmpty) {
-          after = nextAfter;
-        } else if (hasMore) {
-          final last = nodes.last as Map<String, dynamic>;
-          after = (last['nodeId'] ?? last['id']) as String?;
-        } else {
-          after = null;
-        }
-      } while (after != null);
-
-      await _db.setKv('last_cursor', snapshotCursor.toString());
-    } else {
-      // Delta pull
-      bool hasMore = true;
-      while (hasMore) {
-        final delta = await _api!.fetchDelta(cursor: cursor);
-        cursor = delta['cursor'] as int? ?? cursor;
-        hasMore = delta['hasMore'] as bool? ?? false;
-
-        final changes = delta['changes'] as List<dynamic>? ?? [];
-        for (final c in changes) {
-          final m = c as Map<String, dynamic>;
-          final nodeId = m['nodeId'] as String;
-          final isDel = m['deleted'] == true || m['action'] == 'DELETE';
-
-          var entry = await _db.getEntryByNodeId(nodeId);
-          if (entry == null) {
-            entry = SyncEntry(
-              nodeId: nodeId,
-              type: m['type'] as String? ?? 'file',
-              remoteParentId: m['parentId'] as String?,
-              remoteName: m['name'] as String?,
-              remoteVersion: m['version'] as int?,
-              remoteHash: m['hash'] as String?,
-              remoteSize: m['size'] as int?,
-              remoteDeleted: isDel,
-              localRelPath: m['name'] as String?,
-              localPresent: false,
-            );
-          } else {
-            entry.remoteParentId = m['parentId'] as String?;
-            entry.remoteName = m['name'] as String?;
-            entry.remoteVersion = m['version'] as int?;
-            entry.remoteHash = m['hash'] as String?;
-            entry.remoteSize = m['size'] as int?;
-            entry.remoteDeleted = isDel;
-          }
-          entry.excluded = !isTracked(entry.localRelPath ?? entry.remoteName ?? '');
-          await _db.saveEntry(entry);
-        }
-        await _db.setKv('last_cursor', cursor.toString());
-      }
-    }
-  }
-
-  Future<void> _applyRemoteNode(Map<String, dynamic> m) async {
-    final nodeId = (m['nodeId'] ?? m['id']) as String;
-    final parentId = (m['parentId'] ?? m['parent_id']) as String?;
-    var entry = await _db.getEntryByNodeId(nodeId);
-    if (entry == null) {
-      entry = SyncEntry(
-        nodeId: nodeId,
-        type: m['type'] as String? ?? 'file',
-        remoteParentId: parentId,
-        remoteName: m['name'] as String?,
-        remoteVersion: m['version'] as int? ?? 1,
-        remoteHash: m['hash'] as String?,
-        remoteSize: m['size'] as int? ?? 0,
-        remoteDeleted: m['deleted_at'] != null || m['deletedAt'] != null,
-        localRelPath: m['name'] as String?,
-        localPresent: false,
-      );
-    } else {
-      entry.remoteParentId = parentId;
-      entry.remoteName = m['name'] as String?;
-      entry.remoteVersion = m['version'] as int? ?? entry.remoteVersion;
-      entry.remoteHash = m['hash'] as String?;
-      entry.remoteSize = m['size'] as int? ?? 0;
-      entry.remoteDeleted = m['deleted_at'] != null || m['deletedAt'] != null;
-    }
-    entry.excluded = !isTracked(entry.localRelPath ?? entry.remoteName ?? '');
-    await _db.saveEntry(entry);
-  }
-
-  Future<void> _mergeLocalScan(Map<String, ScannedItem> scanned) async {
-    final entries = await _db.getAllEntries();
-    final entryByPath = {for (final e in entries) if (e.localRelPath != null) e.localRelPath!.toLowerCase(): e};
-
-    // Mark missing local items
-    for (final e in entries) {
-      if (e.localRelPath != null && !scanned.containsKey(e.localRelPath)) {
-        if (e.localPresent) {
-          e.localPresent = false;
-          await _db.saveEntry(e);
-        }
-      }
-    }
-
-    // Upsert scanned items
-    for (final entryItem in scanned.entries) {
-      final relPath = entryItem.key;
-      final item = entryItem.value;
-      final existing = entryByPath[relPath.toLowerCase()];
-
-      if (existing != null) {
-        existing.localPresent = true;
-        existing.localRelPath = relPath;
-        existing.localSize = item.size;
-        existing.localMtimeNs = item.mtimeMs * 1000000;
-        existing.localHash = item.hash;
-        existing.excluded = !isTracked(relPath);
-        await _db.saveEntry(existing);
+      ));
+    } on _Stopped {
+      return;
+    } on UploadCancelled {
+      return;
+    } on SyncApiException catch (e) {
+      if (e.status == 401) {
+        show(state.value.copyWith(status: SyncStatus.error, message: 'Please sign in again'));
+        if (generation == _generation) onUnauthorized?.call();
       } else {
-        final newEntry = SyncEntry(
-          type: item.isDirectory ? 'folder' : 'file',
-          localRelPath: relPath,
-          localPresent: true,
-          localSize: item.size,
-          localMtimeNs: item.mtimeMs * 1000000,
-          localHash: item.hash,
-          excluded: !isTracked(relPath),
-        );
-        await _db.saveEntry(newEntry);
+        show(state.value.copyWith(status: SyncStatus.error, message: 'Sync stopped: ${e.message}'));
+      }
+    } catch (e) {
+      show(state.value.copyWith(
+          status: SyncStatus.error,
+          message: _isOffline(e) ? 'Cannot reach the server. Will try again.' : 'Sync stopped: $e'));
+    }
+  }
+}
+
+bool _isOffline(Object e) => e is SocketException || e is http.ClientException || e is TimeoutException;
+
+/// The state of a single sync: all entries are held in memory and written back as they change.
+class _SyncRun {
+  final SyncEngine engine;
+  final SyncApiClient api;
+  final Directory root;
+  final int generation;
+  final List<String> problems = [];
+  _SyncRun(this.engine, this.api, this.root, this.generation);
+
+  SyncDB get _db => engine._db;
+  late List<SyncEntry> entries;
+  Directory get _temp => Directory(p.join(root.path, '.telemoon-tmp'));
+
+  bool get _stopped => generation != engine._generation;
+  void _check() {
+    if (_stopped) throw const _Stopped();
+  }
+
+  Future<void> execute(void Function(SyncEngineState) show) async {
+    entries = await _db.getAllEntries();
+    if (!await root.exists()) {
+      // The whole folder is gone. That is a lost folder, not a wish to empty the drive.
+      if (entries.isNotEmpty) await _db.forgetSyncState();
+      entries = [];
+      await root.create(recursive: true);
+    }
+
+    show(engine.state.value.copyWith(message: 'Reading the drive...'));
+    final cursor = await _pull();
+    _spreadDeletes();
+    await _followRemotePaths();
+    await _db.saveAll(entries, kv: {'last_cursor': '$cursor'});
+    _check();
+
+    show(engine.state.value.copyWith(message: 'Looking at local files...'));
+    await _mergeLocal();
+    _check();
+
+    final ops = Planner.plan(entries, deviceName: Platform.localHostname);
+    ops.insertAll(ops.takeWhile((o) => o.kind == SyncOpKind.mkdirRemote || o.kind == SyncOpKind.mkdirLocal || o.kind == SyncOpKind.adopt).length, _localMoves(ops));
+    final byId = {for (final e in entries) e.entryId: e};
+    for (var i = 0; i < ops.length; i++) {
+      _check();
+      final entry = byId[ops[i].entryId];
+      if (entry == null) continue;
+      show(engine.state.value.copyWith(
+          message: '${_verb(ops[i].kind)} ${p.basename(entry.localRelPath ?? entry.remoteName ?? '')}',
+          completedOps: i,
+          totalOps: ops.length));
+      try {
+        await _apply(ops[i], entry);
+      } on SyncApiException catch (e) {
+        if (e.status == 401) rethrow;
+        // Someone changed it a moment ago: the next sync sees the new version and decides again.
+        if (e.code != 'VERSION_CONFLICT') _problem(entry, e.message);
+      } on ChunkedUploadException catch (e) {
+        if (e.statusCode == 401) throw SyncApiException(401, e.message);
+        if (e.code != 'VERSION_CONFLICT') _problem(entry, e.message);
+      } on FileSystemException catch (e) {
+        _problem(entry, e.osError?.message ?? e.message);
+      }
+    }
+    show(engine.state.value.copyWith(completedOps: ops.length, totalOps: ops.length));
+    if (await _temp.exists()) await _temp.delete(recursive: true).catchError((_) => _temp);
+  }
+
+  static String _verb(SyncOpKind k) => switch (k) {
+        SyncOpKind.upload => 'Uploading',
+        SyncOpKind.download => 'Downloading',
+        SyncOpKind.deleteLocal || SyncOpKind.deleteRemote => 'Removing',
+        SyncOpKind.moveRemote || SyncOpKind.moveLocal => 'Moving',
+        _ => 'Syncing',
+      };
+
+  void _problem(SyncEntry e, String why) => problems.add('${e.localRelPath ?? e.remoteName ?? 'item'}: $why');
+
+  // ---------------------------------------------------------- remote side
+
+  static bool _live(SyncEntry e) => e.nodeId != null && !e.remoteDeleted;
+  static String _key(String rel) => rel.toLowerCase();
+
+  void _setRemote(SyncEntry e, Map<String, dynamic> m) {
+    e.remoteParentId = (m['parentId'] ?? m['parent_id']) as String?;
+    e.remoteName = m['name'] as String?;
+    e.remoteVersion = (m['version'] as num?)?.toInt() ?? 1;
+    e.remoteHash = (m['hash'] as String?)?.toLowerCase();
+    e.remoteSize = (m['size'] as num?)?.toInt() ?? 0;
+    e.remoteDeleted = false;
+  }
+
+  /// Applies everything that changed on the drive to [entries]. Returns the new cursor.
+  Future<int> _pull() async {
+    var cursor = int.tryParse(await _db.getKv('last_cursor') ?? '') ?? 0;
+    if (cursor == 0) return _pullSnapshot();
+    final byNode = {for (final e in entries) if (e.nodeId != null) e.nodeId!: e};
+    try {
+      while (true) {
+        _check();
+        final delta = await api.fetchDelta(cursor: cursor, limit: 500);
+        for (final m in (delta['changes'] as List? ?? const []).cast<Map<String, dynamic>>()) {
+          final id = m['nodeId'] as String;
+          var e = byNode[id];
+          if (m['deleted'] == true || m['action'] == 'DELETE') {
+            e?.remoteDeleted = true;
+            continue;
+          }
+          // The journal has one line for a restored folder and none for what is inside it.
+          if (m['type'] == 'folder' && m['action'] != 'CREATE' && (e == null || e.remoteDeleted)) {
+            return _pullSnapshot();
+          }
+          if (e == null) {
+            e = SyncEntry(nodeId: id, type: m['type'] as String? ?? 'file');
+            byNode[id] = e;
+            entries.add(e);
+          }
+          _setRemote(e, m);
+        }
+        cursor = (delta['cursor'] as num?)?.toInt() ?? cursor;
+        if (delta['hasMore'] != true) return cursor;
+      }
+    } on ResyncRequiredException {
+      return _pullSnapshot();
+    }
+  }
+
+  Future<int> _pullSnapshot() async {
+    final byNode = {for (final e in entries) if (e.nodeId != null) e.nodeId!: e};
+    final seen = <String>{};
+    int? cursor;
+    String? after;
+    while (true) {
+      _check();
+      final snap = await api.fetchSnapshot(after: after, limit: 500);
+      // The first page's cursor: changes made while reading further pages are then read again.
+      cursor ??= (snap['snapshotCursor'] as num?)?.toInt() ?? 0;
+      final nodes = (snap['nodes'] as List? ?? const []).cast<Map<String, dynamic>>();
+      for (final m in nodes) {
+        final id = (m['nodeId'] ?? m['id']) as String;
+        seen.add(id);
+        final e = byNode.putIfAbsent(id, () {
+          final added = SyncEntry(nodeId: id, type: m['type'] as String? ?? 'file');
+          entries.add(added);
+          return added;
+        });
+        _setRemote(e, m);
+      }
+      if (snap['hasMore'] != true || nodes.isEmpty) break;
+      after = (nodes.last['nodeId'] ?? nodes.last['id']) as String;
+    }
+    for (final e in entries) {
+      if (e.nodeId != null && !seen.contains(e.nodeId)) e.remoteDeleted = true;
+    }
+    return cursor;
+  }
+
+  /// Deleting a folder on the drive is one journal line; everything inside went with it.
+  void _spreadDeletes() {
+    final byNode = {for (final e in entries) if (e.nodeId != null) e.nodeId!: e};
+    for (final e in entries.where(_live)) {
+      final visited = <String>{};
+      for (var up = byNode[e.remoteParentId]; up != null && visited.add(up.nodeId!); up = byNode[up.remoteParentId]) {
+        if (up.remoteDeleted) {
+          e.remoteDeleted = true;
+          break;
+        }
       }
     }
   }
 
-  Future<void> _executeOp(SyncOp op) async {
-    final root = _syncRoot!.path;
-    final rel = op.payload['relPath'] as String? ?? '';
+  /// Where each drive item belongs locally, or null if its folder is unknown.
+  Map<SyncEntry, String?> _wantedPaths() {
+    final byNode = {for (final e in entries) if (_live(e)) e.nodeId!: e};
+    final done = <SyncEntry, String?>{};
+    String? pathOf(SyncEntry e, int depth) {
+      if (done.containsKey(e)) return done[e];
+      if (depth > 200 || (e.remoteName ?? '').isEmpty) return done[e] = null;
+      final parent = e.remoteParentId;
+      if (parent == null || parent == 'root') return done[e] = e.remoteName;
+      final up = byNode[parent];
+      final base = up == null ? null : pathOf(up, depth + 1);
+      return done[e] = base == null ? null : '$base/${e.remoteName}';
+    }
 
+    for (final e in entries.where(_live)) {
+      pathOf(e, 0);
+    }
+    return done;
+  }
+
+  /// Gives new drive items a local path, and moves local files whose drive item was renamed or moved.
+  Future<void> _followRemotePaths() async {
+    final wanted = _wantedPaths();
+    final order = wanted.keys.toList()
+      ..sort((a, b) => (wanted[a] ?? '').split('/').length.compareTo((wanted[b] ?? '').split('/').length));
+    final byPath = {for (final e in entries) if (e.localRelPath != null) _key(e.localRelPath!): e};
+    final gone = <SyncEntry>{};
+    var rulesChanged = false;
+
+    for (final e in order) {
+      final to = wanted[e];
+      final from = e.localRelPath;
+      if (to == null || to == from) {
+        if (from != null && e.localPresent && e.hasBase) {
+          e.baseName = e.remoteName;
+          e.baseParentId = e.remoteParentId;
+        }
+        continue;
+      }
+
+      final holder = byPath[_key(to)];
+      if (holder != null && holder != e) {
+        if (!_live(holder) && holder.type == e.type && !e.localPresent) {
+          // A local item nobody uploaded yet, or one whose old drive item was deleted and replaced by
+          // this one. The file on disk now belongs to this entry.
+          e
+            ..localPresent = holder.localPresent
+            ..localHash = holder.localHash
+            ..localSize = holder.localSize
+            ..localMtimeNs = holder.localMtimeNs;
+          if (holder.hasBase) {
+            e
+              ..baseVersion = 0
+              ..baseHash = holder.baseHash
+              ..baseSize = holder.baseSize
+              ..baseName = e.remoteName
+              ..baseParentId = e.remoteParentId;
+          }
+          holder.localRelPath = null;
+          gone.add(holder);
+        } else if (!_live(holder) && !holder.localPresent) {
+          holder.localRelPath = null;
+          gone.add(holder);
+        } else {
+          _problem(e, 'another item here already uses the name "$to"');
+          continue;
+        }
+      }
+
+      if (from != null) {
+        if (engine._renameRules(from, to)) rulesChanged = true;
+        if (e.localPresent && engine.isTracked(to)) {
+          if (!await _moveOnDisk(e, from, to)) continue;
+          _movedKeepsContent(e);
+        } else if (e.localPresent) {
+          continue; // untracked: leave the copy on this device alone
+        }
+        byPath.remove(_key(from));
+        if (e.isFolder) {
+          for (final child in entries) {
+            final c = child.localRelPath;
+            if (child == e || c == null || !_key(c).startsWith('${_key(from)}/')) continue;
+            byPath.remove(_key(c));
+            child.localRelPath = to + c.substring(from.length);
+            byPath[_key(child.localRelPath!)] = child;
+          }
+        }
+      }
+      e.localRelPath = to;
+      byPath[_key(to)] = e;
+    }
+
+    entries.removeWhere(gone.contains);
+    await _db.deleteEntries(gone.map((e) => e.entryId).whereType<int>());
+    if (rulesChanged) await engine._saveRules();
+  }
+
+  Future<bool> _moveOnDisk(SyncEntry e, String from, String to) async {
+    final src = _local(from);
+    final dst = _local(to);
+    if (src == null || dst == null) return false;
+    final FileSystemEntity item = e.isFolder ? Directory(src) : File(src);
+    if (!await item.exists()) return true; // the scan will notice
+    final sameItem = p.equals(src.toLowerCase(), dst.toLowerCase());
+    if (!sameItem && await FileSystemEntity.type(dst) != FileSystemEntityType.notFound) {
+      _problem(e, 'cannot be renamed to "$to": that name is taken on this device');
+      return false;
+    }
+    try {
+      await Directory(p.dirname(dst)).create(recursive: true);
+      await item.rename(dst);
+      return true;
+    } on FileSystemException catch (err) {
+      _problem(e, 'cannot be renamed to "$to": ${err.osError?.message ?? err.message}');
+      return false;
+    }
+  }
+
+  /// A rename raises the version but not the content, so the file must not be downloaded again.
+  void _movedKeepsContent(SyncEntry e) {
+    if (!e.hasBase) return;
+    final renamed = e.baseName != e.remoteName || e.baseParentId != e.remoteParentId;
+    e.baseName = e.remoteName;
+    e.baseParentId = e.remoteParentId;
+    if (!renamed) return;
+    final sameContent = e.remoteHash == null ? e.remoteSize == e.baseSize : e.remoteHash == e.baseHash;
+    if (e.isFolder || sameContent) e.baseVersion = e.remoteVersion;
+  }
+
+  // ---------------------------------------------------------- local side
+
+  Future<void> _mergeLocal() async {
+    final previous = {
+      for (final e in entries)
+        if (e.localRelPath != null && e.localPresent && e.isFile)
+          e.localRelPath!: ScannedItem(
+            relPath: e.localRelPath!,
+            isDirectory: false,
+            size: e.localSize ?? -1,
+            mtimeMs: (e.localMtimeNs ?? 0) ~/ 1000000,
+            hash: e.localHash,
+          ),
+    };
+    final scanned = await LocalScanner.scan(root, previousScan: previous);
+    final onDisk = {for (final s in scanned.values) _key(s.relPath): s};
+    final byPath = {for (final e in entries) if (e.localRelPath != null) _key(e.localRelPath!): e};
+
+    for (final e in byPath.values) {
+      final s = onDisk[_key(e.localRelPath!)];
+      e.localPresent = s != null && s.isDirectory == e.isFolder;
+    }
+    for (final s in scanned.values) {
+      var e = byPath[_key(s.relPath)];
+      if (e == null) {
+        e = SyncEntry(type: s.isDirectory ? 'folder' : 'file', localPresent: true);
+        entries.add(e);
+      } else if (e.isFolder != s.isDirectory) {
+        continue; // a file took a folder's name: sort out the old item first, this one next time
+      }
+      // On systems that ignore case, keep the drive's spelling for its own items.
+      if (!_live(e) || File(p.join(root.path, e.localRelPath ?? '')).existsSync() == false) e.localRelPath = s.relPath;
+      e.localSize = s.size;
+      e.localMtimeNs = s.mtimeMs * 1000000;
+      e.localHash = s.isDirectory ? null : s.hash;
+      if (!s.isDirectory && s.hash == null && engine.isTracked(s.relPath)) {
+        _problem(e, 'cannot be read right now (is it open in another program?)');
+      }
+    }
+
+    final gone = <SyncEntry>{};
+    for (final e in entries) {
+      final rel = e.localRelPath;
+      e.excluded = rel == null || !engine.isTracked(rel) || LocalScanner.isIgnoredPath(rel, isDir: e.isFolder);
+      if (e.localPresent) continue;
+      if (!_live(e)) {
+        gone.add(e); // gone on both sides
+      } else if (e.excluded) {
+        // Removed here while untracked: tracking it again must download it, not delete it from the drive.
+        _forgetBase(e);
+      }
+    }
+    entries.removeWhere(gone.contains);
+    await _db.deleteEntries(gone.map((e) => e.entryId).whereType<int>());
+    await _db.saveAll(entries);
+  }
+
+  void _forgetBase(SyncEntry e) {
+    e
+      ..baseVersion = null
+      ..baseName = null
+      ..baseParentId = null
+      ..baseHash = null
+      ..baseSize = null;
+  }
+
+  /// A file that vanished in one place and turned up with the same content in another was moved. Moving
+  /// the drive item keeps its links and history, and nothing has to be sent.
+  List<SyncOp> _localMoves(List<SyncOp> ops) {
+    final byId = {for (final e in entries) e.entryId: e};
+    final removed = <String, List<SyncOp>>{};
+    final added = <String, List<SyncOp>>{};
+    for (final op in ops) {
+      final e = byId[op.entryId];
+      if (e == null || !e.isFile) continue;
+      if (op.kind == SyncOpKind.deleteRemote && e.baseHash != null && (e.baseSize ?? 0) > 0) {
+        removed.putIfAbsent('${e.baseHash}', () => []).add(op);
+      } else if (op.kind == SyncOpKind.upload && e.nodeId == null && e.localHash != null) {
+        added.putIfAbsent('${e.localHash}', () => []).add(op);
+      }
+    }
+    final moves = <SyncOp>[];
+    for (final hash in removed.keys) {
+      if (removed[hash]!.length != 1 || added[hash]?.length != 1) continue; // ambiguous
+      final from = removed[hash]!.single;
+      final to = added[hash]!.single;
+      ops
+        ..remove(from)
+        ..remove(to);
+      moves.add(SyncOp(
+        entryId: from.entryId,
+        kind: SyncOpKind.moveRemote,
+        payload: {'toEntryId': to.entryId},
+        idempotencyKey: 'mov_rem_${from.payload['nodeId']}_$hash',
+      ));
+    }
+    return moves;
+  }
+
+  // ---------------------------------------------------------- doing it
+
+  String? _local(String rel) {
+    final clean = rel.replaceAll('\\', '/').trim();
+    if (clean.isEmpty) return null;
+    final candidate = p.normalize(p.join(root.path, clean));
+    return p.isWithin(root.path, candidate) ? candidate : null;
+  }
+
+  String _localOf(SyncEntry e) =>
+      _local(e.localRelPath ?? '') ?? (throw FileSystemException('This name cannot be used on this device'));
+
+  /// Guards files the user is working on: false if [e]'s file changed after it was scanned.
+  Future<bool> _asScanned(SyncEntry e, String path) async {
+    final stat = await FileStat.stat(path);
+    if (stat.type == FileSystemEntityType.notFound) return !e.localPresent;
+    return e.localPresent &&
+        stat.size == e.localSize &&
+        stat.modified.millisecondsSinceEpoch == (e.localMtimeNs ?? 0) ~/ 1000000;
+  }
+
+  Future<void> _requireAsScanned(SyncEntry e, String path) async {
+    if (!await _asScanned(e, path)) throw FileSystemException('changed while syncing; will look again next time');
+  }
+
+  Future<void> _apply(SyncOp op, SyncEntry e) async {
     switch (op.kind) {
+      case SyncOpKind.adopt:
+        _agree(e);
+        if (e.isFile) e.baseHash = e.localHash;
+        await _db.saveEntry(e);
+
       case SyncOpKind.mkdirLocal:
-        final dir = Directory(p.join(root, rel));
-        if (!await dir.exists()) {
-          await dir.create(recursive: true);
-        }
-        if (op.entryId != null) {
-          final entry = (await _db.getAllEntries()).firstWhere((e) => e.entryId == op.entryId);
-          entry.baseVersion = entry.remoteVersion;
-          entry.baseName = entry.remoteName;
-          entry.baseParentId = entry.remoteParentId;
-          entry.localPresent = true;
-          await _db.saveEntry(entry);
-        }
-        break;
+        await Directory(_localOf(e)).create(recursive: true);
+        e.localPresent = true;
+        _agree(e);
+        await _db.saveEntry(e);
 
       case SyncOpKind.mkdirRemote:
-        final name = op.payload['name'] as String;
-        final res = await _api!.createFolder(parentId: 'root', name: name);
-        if (op.entryId != null) {
-          final entry = (await _db.getAllEntries()).firstWhere((e) => e.entryId == op.entryId);
-          entry.nodeId = res['id'] as String;
-          entry.baseVersion = res['version'] as int? ?? 1;
-          entry.baseName = name;
-          entry.remoteVersion = entry.baseVersion;
-          entry.remoteName = name;
-          await _db.saveEntry(entry);
-        }
-        break;
+        await _remoteFolder(e.localRelPath!);
+
+      case SyncOpKind.moveRemote:
+        final target = entries.firstWhere((x) => x.entryId == op.payload['toEntryId']);
+        final rel = target.localRelPath!;
+        final node = await api.moveOrRenameNode(
+          nodeId: e.nodeId!,
+          name: p.posix.basename(rel),
+          parentId: await _remoteParent(rel),
+          version: e.baseVersion,
+        );
+        entries.remove(target);
+        await _db.deleteEntry(target.entryId!);
+        _setRemote(e, node);
+        e
+          ..localRelPath = rel
+          ..localPresent = true
+          ..localHash = target.localHash
+          ..localSize = target.localSize
+          ..localMtimeNs = target.localMtimeNs;
+        _agree(e);
+        e.baseHash = e.localHash;
+        await _db.saveEntry(e);
 
       case SyncOpKind.upload:
-        final file = File(p.join(root, rel));
-        if (await file.exists()) {
-          final name = p.basename(rel);
-          final res = await _api!.uploadFile(
-            file: file,
-            name: name,
-            parentId: 'root',
-            hash: op.payload['hash'] as String?,
-            baseVersion: op.payload['baseVersion'] as int?,
-            replaceNodeId: op.payload['nodeId'] as String?,
-          );
-          if (op.entryId != null) {
-            final entry = (await _db.getAllEntries()).firstWhere((e) => e.entryId == op.entryId);
-            entry.nodeId = res['id'] as String;
-            entry.baseVersion = res['version'] as int?;
-            entry.baseName = res['name'] as String?;
-            entry.baseHash = res['hash'] as String?;
-            entry.baseSize = res['size'] as int?;
-            entry.remoteVersion = entry.baseVersion;
-            entry.remoteName = entry.baseName;
-            entry.remoteHash = entry.baseHash;
-            entry.remoteSize = entry.baseSize;
-            await _db.saveEntry(entry);
-          }
-        }
-        break;
+        await _upload(e, replace: op.payload['replaceNodeId'] as String?);
 
       case SyncOpKind.download:
-        final nodeId = op.payload['nodeId'] as String;
-        final dest = p.join(root, rel);
-        await _api!.downloadFile(
-          nodeId: nodeId,
-          destinationPath: dest,
-          expectedHash: op.payload['hash'] as String?,
-        );
-        if (op.entryId != null) {
-          final entry = (await _db.getAllEntries()).firstWhere((e) => e.entryId == op.entryId);
-          entry.baseVersion = entry.remoteVersion;
-          entry.baseName = entry.remoteName;
-          entry.baseHash = entry.remoteHash;
-          entry.baseSize = entry.remoteSize;
-          entry.localPresent = true;
-          entry.localHash = entry.remoteHash;
-          await _db.saveEntry(entry);
-        }
-        break;
+        final path = _localOf(e);
+        await _requireAsScanned(e, path);
+        final got = await _download(e);
+        await _requireAsScanned(e, path); // it may have been edited during a long download
+        await _place(got.file, path);
+        await _downloaded(e, path, got.hash);
 
       case SyncOpKind.deleteLocal:
-        final isDir = op.payload['type'] == 'folder';
-        final fPath = p.join(root, rel);
-        if (isDir) {
-          final dir = Directory(fPath);
-          if (await dir.exists()) await dir.delete(recursive: true);
+        final path = _localOf(e);
+        if (e.isFolder) {
+          if (!e.remoteDeleted) return; // something inside was newer and brought it back
+          if (!await _removeEmptyFolder(Directory(path))) {
+            // Still holds things the drive does not have. Keep it as a local folder.
+            e.nodeId = null;
+            _forgetBase(e);
+            await _db.saveEntry(e);
+            return;
+          }
         } else {
-          final file = File(fPath);
-          if (await file.exists()) await file.delete();
+          await _requireAsScanned(e, path);
+          await File(path).delete();
         }
-        if (op.entryId != null) {
-          await _db.deleteEntry(op.entryId!);
-        }
-        break;
+        entries.remove(e);
+        await _db.deleteEntry(e.entryId!);
 
       case SyncOpKind.deleteRemote:
-        final nodeId = op.payload['nodeId'] as String;
-        final ver = op.payload['version'] as int?;
-        await _api!.deleteNode(nodeId: nodeId, version: ver);
-        if (op.entryId != null) {
-          await _db.deleteEntry(op.entryId!);
+        if (e.isFolder && _keepsSomething(e)) {
+          // Untracked or newer items live inside it on the drive, so the folder stays there.
+          _forgetBase(e);
+          await _db.saveEntry(e);
+          return;
         }
-        break;
-
-      case SyncOpKind.moveLocal:
-        final toName = op.payload['toName'] as String;
-        final oldFile = File(p.join(root, rel));
-        final newPath = p.join(oldFile.parent.path, toName);
-        if (await oldFile.exists()) {
-          await oldFile.rename(newPath);
-        }
-        if (op.entryId != null) {
-          final entry = (await _db.getAllEntries()).firstWhere((e) => e.entryId == op.entryId);
-          entry.localRelPath = p.relative(newPath, from: root).replaceAll('\\', '/');
-          entry.baseName = toName;
-          entry.baseVersion = entry.remoteVersion;
-          await _db.saveEntry(entry);
-        }
-        break;
-
-      case SyncOpKind.adopt:
-        if (op.entryId != null) {
-          final entry = (await _db.getAllEntries()).firstWhere((e) => e.entryId == op.entryId);
-          entry.baseVersion = entry.remoteVersion;
-          entry.baseHash = entry.remoteHash;
-          entry.baseSize = entry.remoteSize;
-          entry.baseName = entry.remoteName;
-          await _db.saveEntry(entry);
-        }
-        break;
+        await api.deleteNode(nodeId: e.nodeId!, version: e.baseVersion);
+        entries.remove(e);
+        await _db.deleteEntry(e.entryId!);
 
       case SyncOpKind.conflict:
-        final origRel = (op.payload['origRelPath'] ?? op.payload['originalRelPath']) as String;
-        final conflictRel = op.payload['conflictRelPath'] as String;
-        final origFile = File(p.join(root, origRel));
-        final conflictFile = File(p.join(root, conflictRel));
+        await _conflict(op, e);
 
-        // 1. Rename local file to conflicted copy
-        if (await origFile.exists()) {
-          await origFile.rename(conflictFile.path);
-        }
-
-        // 2. Download remote file to original path
-        final nodeId = op.payload['nodeId'] as String;
-        await _api!.downloadFile(
-          nodeId: nodeId,
-          destinationPath: origFile.path,
-          expectedHash: op.payload['remoteHash'] as String?,
-        );
-
-        // 3. Upload conflicted copy as a new file
-        if (await conflictFile.exists()) {
-          await _api!.uploadFile(
-            file: conflictFile,
-            name: p.basename(conflictRel),
-            parentId: 'root',
-          );
-        }
-
-        // 4. Update state conflicts list
-        final currentConflicts = List<String>.from(state.value.conflicts);
-        currentConflicts.add(p.basename(conflictRel));
-        state.value = state.value.copyWith(conflicts: currentConflicts);
-
-        // 5. Update DB entry base
-        if (op.entryId != null) {
-          final entry = (await _db.getAllEntries()).firstWhere((e) => e.entryId == op.entryId);
-          entry.baseVersion = entry.remoteVersion;
-          entry.baseHash = entry.remoteHash;
-          entry.baseSize = entry.remoteSize;
-          entry.localPresent = true;
-          await _db.saveEntry(entry);
-        }
-        break;
-
-      default:
-        break;
+      case SyncOpKind.moveLocal:
+        break; // done before planning
     }
+  }
+
+  void _agree(SyncEntry e) {
+    e
+      ..baseVersion = e.remoteVersion
+      ..baseName = e.remoteName
+      ..baseParentId = e.remoteParentId
+      ..baseHash = e.remoteHash
+      ..baseSize = e.isFile ? (e.localSize ?? e.remoteSize) : e.remoteSize;
+  }
+
+  Future<({File file, String hash})> _download(SyncEntry e) => api.downloadToTemp(
+        nodeId: e.nodeId!,
+        tempDir: _temp,
+        expectedHash: e.remoteHash,
+        expectedSize: e.remoteSize,
+        isCancelled: () => _stopped,
+      );
+
+  Future<void> _place(File temp, String path) async {
+    await Directory(p.dirname(path)).create(recursive: true);
+    await temp.rename(path); // replaces an existing file in one step
+  }
+
+  Future<void> _downloaded(SyncEntry e, String path, String hash) async {
+    final stat = await FileStat.stat(path);
+    e
+      ..localPresent = true
+      ..localHash = hash
+      ..localSize = stat.size
+      ..localMtimeNs = stat.modified.millisecondsSinceEpoch * 1000000;
+    _agree(e);
+    e.baseHash = hash; // the drive does not always know the hash of large files
+    await _db.saveEntry(e);
+  }
+
+  Future<void> _upload(SyncEntry e, {String? replace}) async {
+    final path = _localOf(e);
+    await _requireAsScanned(e, path);
+    final node = await api.uploadFile(
+      file: File(path),
+      name: p.posix.basename(e.localRelPath!),
+      parentId: await _remoteParent(e.localRelPath!),
+      hash: e.localHash,
+      baseVersion: replace == null ? null : e.baseVersion,
+      replaceNodeId: replace,
+      isCancelled: () => _stopped,
+    );
+    e.nodeId = node['id'] as String;
+    _setRemote(e, node); // if the drive had to pick another name, the next sync renames the local file
+    _agree(e);
+    e.baseHash = e.localHash;
+    await _db.saveEntry(e);
+  }
+
+  Future<String> _remoteParent(String rel) async {
+    final dir = p.posix.dirname(rel);
+    return dir == '.' ? 'root' : _remoteFolder(dir);
+  }
+
+  /// The drive folder for a local folder, created if the drive does not have it (any more).
+  Future<String> _remoteFolder(String rel) async {
+    var e = entries.where((x) => x.isFolder && x.localRelPath != null && _key(x.localRelPath!) == _key(rel)).firstOrNull;
+    if (e != null && _live(e)) return e.nodeId!;
+    final parentId = await _remoteParent(rel);
+    final node = await api.createFolder(parentId: parentId, name: p.posix.basename(rel));
+    if (e == null) {
+      e = SyncEntry(type: 'folder', localRelPath: rel);
+      entries.add(e);
+    }
+    e
+      ..nodeId = node['id'] as String
+      ..localPresent = true;
+    _setRemote(e, node);
+    _agree(e);
+    await _db.saveEntry(e);
+    return e.nodeId!;
+  }
+
+  bool _keepsSomething(SyncEntry folder) {
+    final prefix = '${_key(folder.localRelPath ?? '')}/';
+    return entries.any((x) => x != folder && _live(x) && x.localRelPath != null && _key(x.localRelPath!).startsWith(prefix));
+  }
+
+  static const _litter = {'desktop.ini', 'thumbs.db', '.ds_store'};
+
+  Future<bool> _removeEmptyFolder(Directory dir) async {
+    if (!await dir.exists()) return true;
+    final left = await dir.list(followLinks: false).toList();
+    if (left.any((x) => x is! File || !_litter.contains(p.basename(x.path).toLowerCase()))) return false;
+    await dir.delete(recursive: true);
+    return true;
+  }
+
+  Future<void> _conflict(SyncOp op, SyncEntry e) async {
+    final path = _localOf(e);
+    final got = await _download(e);
+    await _requireAsScanned(e, path);
+    if (got.hash == e.localHash) {
+      // Same content after all; the drive just did not know its hash.
+      await got.file.delete();
+      await _downloaded(e, path, got.hash);
+      return;
+    }
+
+    final wanted = op.payload['conflictRelPath'] as String;
+    final ext = p.posix.extension(wanted);
+    var rel = wanted;
+    for (var i = 2; await FileSystemEntity.type(_local(rel)!) != FileSystemEntityType.notFound; i++) {
+      rel = '${wanted.substring(0, wanted.length - ext.length)} $i$ext';
+    }
+    await File(path).rename(_local(rel)!);
+    final copy = SyncEntry(
+      type: 'file',
+      localRelPath: rel,
+      localPresent: true,
+      localHash: e.localHash,
+      localSize: e.localSize,
+      localMtimeNs: e.localMtimeNs,
+    );
+    await _place(got.file, path);
+    await _downloaded(e, path, got.hash);
+    entries.add(copy);
+    await _db.saveEntry(copy);
+    engine.state.value = engine.state.value.copyWith(conflicts: [...engine.state.value.conflicts, p.basename(rel)]);
+    await _upload(copy);
   }
 }
