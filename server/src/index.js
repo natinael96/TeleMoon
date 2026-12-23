@@ -5,7 +5,7 @@ import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import mongoose from "mongoose";
 import { cfg } from "./config.js";
-import { connectDB } from "./db.js";
+import { connectDB, pinLegacyChunks } from "./db.js";
 import { getDiskStats } from "./ffmpeg.js";
 import { api } from "./routes.js";
 import { initTelegram, tg } from "./telegram.js";
@@ -46,6 +46,7 @@ function spawnWorkerProcess() {
 
 (async () => {
   await connectDB();
+  await pinLegacyChunks();
 
   if (process.env.NODE_ENV === "production" && !cfg.publicUrl) {
     console.warn("[config] PUBLIC_URL is unset in production; shared links will rely on request Host headers.");

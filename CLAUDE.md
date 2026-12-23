@@ -96,6 +96,7 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 - 2026-12-23 "Connect Telegram": the bot shows a channel button (`KeyboardButtonRequestPeer`) and Telegram makes the bot admin of the picked channel. `t.me/<bot>?startchannel` is the fallback for clients without that button.
 - 2026-12-23 `release-app.yml` publishes version 1.1.<run> for every push to main that touches `app/`. The app looks at the newest release at start, every 3 h and on resume. Windows swaps its own files and restarts; Android opens the system installer. Android needs the signing secrets (see app/README.md).
 - 2026-12-23 Faster uploads: 8 pieces in parallel to Telegram (GramJS sends one per round trip by default), 1–4 parts in parallel from clients depending on how quick parts are, request timeout 30 min. The app skips the whole-file hash above 1 GB. Status has `savedBytes` (includes the message being sent).
+- 2026-12-24 At start, `pinLegacyChunks` writes the default channel onto old chunks of people without their own channel, so connecting one later cannot orphan them. Items with `owner_id: null` (very old, shared by everyone) are no longer listed; `check-duplicate-blobs.js` counts them.
 
 ## Roadmap
 

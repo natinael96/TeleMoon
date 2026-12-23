@@ -834,6 +834,18 @@ export async function backfillUserChunksChannel(userId, channelId) {
   }
 }
 
+/**
+ * Before chunks stored their own channel, people without a channel of their own used the server's default one.
+ * Write that down while it is still known: once they connect a channel, these files would be looked for there.
+ */
+export async function pinLegacyChunks() {
+  const channel = (await getSetting("channel")) || cfg.channel;
+  if (!channel) return;
+  for (const { id } of await User.find({ channel_id: null }, { id: 1 }).lean()) {
+    await backfillUserChunksChannel(id, channel);
+  }
+}
+
 export async function setUserChannelAndBackfill(userId, newChannelId) {
   if (!userId || !newChannelId) return;
   const cleanNew = String(newChannelId).trim();

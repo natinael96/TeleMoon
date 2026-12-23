@@ -1,4 +1,5 @@
-// Read-only: counts stored files that would block the unique "same content" index on blobs.
+// Read-only: counts stored files that would block the unique "same content" index on blobs,
+// and old items without an owner, which the app does not show to anyone.
 // Run from the project root: node server/scripts/check-duplicate-blobs.js
 // Uses MONGODB_URI from the environment, or from server/.env. It never writes.
 import path from "node:path";
@@ -37,6 +38,8 @@ try {
   console.log(`Stored contents: ${await blobs.countDocuments()}`);
   console.log(`Unique index: ${built ? "in place" : "not built yet"}`);
   console.log(`Duplicated contents: ${groups.length} (${extra} extra copies, ${(bytes / 2 ** 20).toFixed(1)} MB)`);
+  const ownerless = await conn.collection("nodes").countDocuments({ owner_id: null, id: { $ne: "root" }, deleted_at: null });
+  console.log(`Items without an owner (kept, but not shown): ${ownerless}`);
   console.log(extra ? "The index cannot be built until these are resolved." : "Nothing blocks the index.");
 } finally {
   await conn.close();

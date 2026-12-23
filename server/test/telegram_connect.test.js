@@ -7,7 +7,7 @@ import telegram from "telegram";
 import bigInt from "big-integer";
 import { api } from "../src/routes.js";
 import { cfg } from "../src/config.js";
-import { connectDB, TgEntity, TgLink, User, getSetting, setSetting, Setting } from "../src/db.js";
+import { Chunk, connectDB, createFileNode, pinLegacyChunks, setUserChannelAndBackfill, TgEntity, TgLink, User, getSetting, setSetting, Setting } from "../src/db.js";
 import { tg } from "../src/telegram.js";
 import { linkTiming, onLinkUpdate } from "../src/telegram-link.js";
 
@@ -144,6 +144,16 @@ try {
   tg.mode = "user";
   assert.equal((await call("POST", "/tg/link", c)).status, 409);
   tg.mode = "bot";
+
+  // Files from before chunks knew their channel stay where they are when their owner connects one.
+  const legacy = await User.findOne({ handle: handles[2] }).lean();
+  const { node } = await createFileNode({ parentId: "root", name: "old.txt", size: 4, ownerId: legacy.id, parts: [{ msg_id: 5, size: 4 }] });
+  await Chunk.updateMany({ msg_id: 5, size: 4 }, { $set: { channel_id: null } });
+  await setSetting("channel", "-100999");
+  await pinLegacyChunks();
+  await setUserChannelAndBackfill(legacy.id, "-100555");
+  const chunk = await Chunk.findOne({ $or: [{ file_id: node.id }, { blob_id: node.blob_id }] }).lean();
+  assert.equal(chunk.channel_id, "-100999");
 
   // What the sign-up form needs to know.
   const old = [cfg.inviteCode, cfg.allowSignup, process.env.NODE_ENV];
