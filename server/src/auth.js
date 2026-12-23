@@ -5,17 +5,93 @@ import { User, UploadSession } from "./db.js";
 import { findApiKeyByRawKey, sha256Hex, touchApiKeyLastUsed } from "./api-db.js";
 
 export function sign(user) {
-  return jwt.sign({ id: user.id, handle: user.handle }, cfg.jwtSecret, {
-    expiresIn: "30d",
-  });
+  return jwt.sign(
+    { type: "session", id: user.id, handle: user.handle, tv: user.token_version ?? 1 },
+    cfg.jwtSecret,
+    {
+      audience: "telemoon:session",
+      issuer: "telemoon",
+      expiresIn: "7d",
+    }
+  );
 }
 
-/** Bearer header, or ?t= query for <a>/<video>/<img> download URLs. */
-export function auth(req, res, next) {
+export function signMediaToken(user) {
+  return jwt.sign(
+    { type: "media", id: user.id, handle: user.handle, tv: user.token_version ?? 1 },
+    cfg.jwtSecret,
+    {
+      audience: "telemoon:media",
+      issuer: "telemoon",
+      expiresIn: "15m",
+    }
+  );
+}
+
+export function verifySessionToken(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const decoded = jwt.verify(raw, cfg.jwtSecret, {
+    audience: "telemoon:session",
+    issuer: "telemoon",
+  });
+  if (!decoded || decoded.type !== "session" || typeof decoded.id !== "string") {
+    throw new Error("Invalid session token");
+  }
+  return decoded;
+}
+
+export function verifyMediaOrSessionToken(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const decoded = jwt.verify(raw, cfg.jwtSecret, {
+    audience: ["telemoon:media", "telemoon:session"],
+    issuer: "telemoon",
+  });
+  if (
+    !decoded ||
+    (decoded.type !== "media" && decoded.type !== "session") ||
+    typeof decoded.id !== "string"
+  ) {
+    throw new Error("Invalid token");
+  }
+  return decoded;
+}
+
+async function validateTokenVersion(decoded) {
+  const userDoc = await User.findOne(
+    { id: decoded.id },
+    { id: 1, token_version: 1 }
+  ).lean();
+  if (!userDoc) return false;
+  if ((userDoc.token_version ?? 1) !== (decoded.tv ?? 1)) return false;
+  return true;
+}
+
+/** Bearer header, or ?t= query for legacy session downloads. */
+export async function auth(req, res, next) {
   const raw =
     req.headers.authorization?.replace(/^Bearer\s+/i, "") || req.query.t;
   try {
-    req.user = jwt.verify(raw, cfg.jwtSecret);
+    const decoded = verifySessionToken(raw);
+    if (!decoded || !(await validateTokenVersion(decoded))) {
+      return res.status(401).json({ error: "unauthorized" });
+    }
+    req.user = decoded;
+    next();
+  } catch {
+    res.status(401).json({ error: "unauthorized" });
+  }
+}
+
+/** Accepts short-lived telemoon:media tokens (L5) or full session tokens for file streaming. */
+export async function authMedia(req, res, next) {
+  const raw =
+    req.headers.authorization?.replace(/^Bearer\s+/i, "") || req.query.t;
+  try {
+    const decoded = verifyMediaOrSessionToken(raw);
+    if (!decoded || !(await validateTokenVersion(decoded))) {
+      return res.status(401).json({ error: "unauthorized" });
+    }
+    req.user = decoded;
     next();
   } catch {
     res.status(401).json({ error: "unauthorized" });
@@ -45,7 +121,7 @@ export function isAdminUser(userDoc) {
 /**
  * Signed-in TeleMoon session only. Explicitly forbids API keys (403) and tickets.
  */
-export function requireSessionAuth(req, res, next) {
+export async function requireSessionAuth(req, res, next) {
   if (req.headers["x-api-key"]) {
     return res.status(403).json({ error: "API keys cannot access session-only endpoints" });
   }
@@ -58,7 +134,11 @@ export function requireSessionAuth(req, res, next) {
     return res.status(401).json({ error: "unauthorized" });
   }
   try {
-    req.user = jwt.verify(raw, cfg.jwtSecret);
+    const decoded = verifySessionToken(raw);
+    if (!decoded || !(await validateTokenVersion(decoded))) {
+      return res.status(401).json({ error: "unauthorized" });
+    }
+    req.user = decoded;
     next();
   } catch {
     return res.status(401).json({ error: "unauthorized" });
@@ -87,21 +167,24 @@ export function requireAdmin(req, res, next) {
   });
 }
 
-// Per-key sliding window rate limiter (timestamps in ms)
+// Per-key and per-IP sliding window rate limiters (timestamps in ms)
 const keyRateBuckets = new Map();
+const ipRateBuckets = new Map();
 
-function checkKeyRateLimit(keyId) {
+function checkKeyRateLimit(keyId, bucket = "upload") {
   const nowMs = Date.now();
   const windowStart = nowMs - 60_000;
-  let hits = keyRateBuckets.get(keyId);
+  const mapKey = `${bucket}:${keyId}`;
+  const maxRpm = bucket === "read" ? cfg.apiKeyRateLimitRpm * 5 : cfg.apiKeyRateLimitRpm;
+  let hits = keyRateBuckets.get(mapKey);
   if (!hits) {
     hits = [];
-    keyRateBuckets.set(keyId, hits);
+    keyRateBuckets.set(mapKey, hits);
   }
   while (hits.length > 0 && hits[0] <= windowStart) {
     hits.shift();
   }
-  if (hits.length >= cfg.apiKeyRateLimitRpm) {
+  if (hits.length >= maxRpm) {
     const retryAfterSec = Math.max(1, Math.ceil((hits[0] + 60_000 - nowMs) / 1000));
     return { allowed: false, retryAfterSec };
   }
@@ -109,15 +192,43 @@ function checkKeyRateLimit(keyId) {
   return { allowed: true };
 }
 
+export function rateLimitByIp({ name = "global", max = 60, windowMs = 60_000 } = {}) {
+  return (req, res, next) => {
+    const rawIp =
+      String(req.headers["x-forwarded-for"] || req.ip || req.socket?.remoteAddress || "unknown")
+        .split(",")[0]
+        .trim() || "unknown";
+    const bucketKey = `${name}:${rawIp}`;
+    const nowMs = Date.now();
+    const cutoff = nowMs - windowMs;
+    let hits = ipRateBuckets.get(bucketKey);
+    if (!hits) {
+      hits = [];
+      ipRateBuckets.set(bucketKey, hits);
+    }
+    while (hits.length > 0 && hits[0] <= cutoff) {
+      hits.shift();
+    }
+    if (hits.length >= max) {
+      const retryAfterSec = Math.max(1, Math.ceil((hits[0] + windowMs - nowMs) / 1000));
+      res.set("Retry-After", String(retryAfterSec));
+      return res.status(429).json({ error: "Too many requests, please try again later" });
+    }
+    hits.push(nowMs);
+    next();
+  };
+}
+
 export function resetRateLimitsForTests() {
   keyRateBuckets.clear();
+  ipRateBuckets.clear();
 }
 
 /**
  * Header-only API key auth (`Authorization: Bearer tm_...` or `X-API-Key: tm_...`).
  * Never reads from query strings. Never logs the full key.
  */
-export function authApiKey(requiredScope = null) {
+export function authApiKey(requiredScope = null, { rateLimitBucket = "upload", skipRateLimit = false } = {}) {
   return async (req, res, next) => {
     if (
       req.query?.api_key ||
@@ -143,10 +254,12 @@ export function authApiKey(requiredScope = null) {
         return res.status(403).json({ error: `API key missing required scope: ${requiredScope}` });
       }
 
-      const rl = checkKeyRateLimit(apiKey.id);
-      if (!rl.allowed) {
-        res.set("Retry-After", String(rl.retryAfterSec));
-        return res.status(429).json({ error: "API key rate limit exceeded" });
+      if (!skipRateLimit) {
+        const rl = checkKeyRateLimit(apiKey.id, rateLimitBucket);
+        if (!rl.allowed) {
+          res.set("Retry-After", String(rl.retryAfterSec));
+          return res.status(429).json({ error: "API key rate limit exceeded" });
+        }
       }
 
       const owner = await User.findOne(

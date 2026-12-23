@@ -158,10 +158,21 @@ export async function probeVideo(sourcePath, { ffprobePath = cfg.ffprobePath } =
     }
   }
 
-  const width = Number(videoStream.width || 0);
-  const height = Number(videoStream.height || 0);
+  let width = Number(videoStream.width || 0);
+  let height = Number(videoStream.height || 0);
   if (width <= 0 || height <= 0) {
     throw Object.assign(new Error("Video stream has invalid dimensions"), { nonRetryable: true });
+  }
+
+  // L11: Account for container rotation metadata (Display Matrix / tags.rotate)
+  let rotation = Number(videoStream.tags?.rotate || 0);
+  if (!rotation && Array.isArray(videoStream.side_data_list)) {
+    const dm = videoStream.side_data_list.find((d) => Number.isFinite(Number(d?.rotation)));
+    if (dm) rotation = Number(dm.rotation);
+  }
+  const absRot = Math.abs(Math.round(rotation)) % 360;
+  if (absRot === 90 || absRot === 270) {
+    [width, height] = [height, width];
   }
 
   const bitrate = Number(format.bit_rate || videoStream.bit_rate || 0);
@@ -171,6 +182,7 @@ export async function probeVideo(sourcePath, { ffprobePath = cfg.ffprobePath } =
     durationSec: Math.round(durationSec * 100) / 100,
     width,
     height,
+    rotation: absRot,
     bitrate: Number.isFinite(bitrate) ? bitrate : 0,
     fps,
     videoCodec: videoStream.codec_name || null,
@@ -209,7 +221,9 @@ export async function extractPoster(
   return { path: posterPath, size: stat.size };
 }
 
-async function runSegment(inputPath, outPattern, segmentTime, timeoutMs, ffmpegPath) {
+async function runSegment(inputPath, outPattern, segmentTime, timeoutMs, ffmpegPath, { videoCodec = null } = {}) {
+  const codecTag =
+    videoCodec === "hevc" || videoCodec === "h265" ? ["-tag:v", "hvc1"] : [];
   const baseArgs = [
     "-nostdin",
     "-protocol_whitelist",
@@ -219,6 +233,7 @@ async function runSegment(inputPath, outPattern, segmentTime, timeoutMs, ffmpegP
     inputPath,
     "-c",
     "copy",
+    ...codecTag,
   ];
   const tailArgs = [
     "-f",
@@ -244,6 +259,74 @@ async function runSegment(inputPath, outPattern, segmentTime, timeoutMs, ffmpegP
       throw firstErr;
     });
   }
+}
+
+async function runTranscodeSegment(inputPath, outPattern, segmentTime, timeoutMs, ffmpegPath) {
+  const args = [
+    "-nostdin",
+    "-protocol_whitelist",
+    "file,pipe",
+    "-y",
+    "-i",
+    inputPath,
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a?",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "23",
+    "-pix_fmt",
+    "yuv420p",
+    "-g",
+    "48",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-f",
+    "segment",
+    "-segment_time",
+    String(segmentTime),
+    "-reset_timestamps",
+    "1",
+    "-segment_format",
+    "mp4",
+    "-segment_format_options",
+    "movflags=+faststart",
+    outPattern,
+  ];
+  await runChild(ffmpegPath, args, { timeoutMs });
+}
+
+async function remuxSingleFaststart(inputPath, outPath, timeoutMs, ffmpegPath, { videoCodec = null } = {}) {
+  const codecTag =
+    videoCodec === "hevc" || videoCodec === "h265" ? ["-tag:v", "hvc1"] : [];
+  await runChild(
+    ffmpegPath,
+    [
+      "-nostdin",
+      "-protocol_whitelist",
+      "file,pipe",
+      "-y",
+      "-i",
+      inputPath,
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a?",
+      "-c",
+      "copy",
+      ...codecTag,
+      "-movflags",
+      "+faststart",
+      outPath,
+    ],
+    { timeoutMs }
+  );
 }
 
 async function ensureUnderPartMax(
@@ -317,11 +400,45 @@ export async function splitMp4Parts({
   durationSec,
   sourceSize,
   bitrate,
+  videoCodec = null,
+  audioCodec = null,
+  formatName = null,
   partMaxBytes = cfg.partMaxBytes,
   ffmpegPath = cfg.ffmpegPath,
   ffprobePath = cfg.ffprobePath,
 }) {
   await fsp.mkdir(outDir, { recursive: true });
+
+  const timeoutMs = Math.max(10 * 60_000, Math.ceil(Math.max(durationSec, 60) * 3) * 1000);
+
+  // M12: Skip splitting small already-compatible MP4/MOV files via fast remux
+  if (
+    sourceSize <= Math.floor(partMaxBytes * 0.9) &&
+    /mp4|mov/i.test(formatName || "") &&
+    ["h264", "hevc", "h265"].includes(videoCodec) &&
+    (!audioCodec || audioCodec === "aac")
+  ) {
+    const fastOut = path.join(outDir, "segment_001.mp4");
+    try {
+      await remuxSingleFaststart(sourcePath, fastOut, timeoutMs, ffmpegPath, { videoCodec });
+      const st = await fsp.stat(fastOut);
+      if (st.size > 0 && st.size <= partMaxBytes) {
+        const partProbe = await probeVideo(fastOut, { ffprobePath }).catch(() => null);
+        return [
+          {
+            idx: 0,
+            path: fastOut,
+            filename: "segment_001.mp4",
+            size: st.size,
+            durationSec: partProbe?.durationSec ?? durationSec ?? null,
+          },
+        ];
+      }
+      await fsp.rm(fastOut, { force: true }).catch(() => {});
+    } catch (_) {
+      await fsp.rm(fastOut, { force: true }).catch(() => {});
+    }
+  }
 
   const targetBytes = Math.floor(partMaxBytes * 0.8);
   const bytesPerSec = Math.max(
@@ -335,35 +452,38 @@ export async function splitMp4Parts({
     segmentTime = Math.max(10, Math.floor(targetBytes / Math.max(bytesPerSec, 1)));
   }
 
-  const timeoutMs = Math.max(10 * 60_000, Math.ceil(Math.max(durationSec, 60) * 3) * 1000);
-  await runSegment(
-    sourcePath,
-    path.join(outDir, "part_%03d.mp4"),
-    segmentTime,
-    timeoutMs,
-    ffmpegPath
-  );
+  const collectAndVerifyParts = async (segPattern) => {
+    const files = (await fsp.readdir(outDir))
+      .filter((f) => f.endsWith(".mp4") && f.startsWith(segPattern))
+      .sort()
+      .map((f) => path.join(outDir, f));
+    if (files.length === 0) throw new Error("ffmpeg produced zero MP4 parts");
+    const checked = [];
+    for (const p of files) {
+      const expanded = await ensureUnderPartMax(p, segmentTime, outDir, partMaxBytes, timeoutMs, ffmpegPath);
+      checked.push(...expanded);
+    }
+    return checked;
+  };
 
-  const initialFiles = (await fsp.readdir(outDir))
-    .filter((f) => f.endsWith(".mp4"))
-    .sort()
-    .map((f) => path.join(outDir, f));
-
-  if (initialFiles.length === 0) {
-    throw new Error("ffmpeg produced zero MP4 parts");
-  }
-
-  const checkedParts = [];
-  for (const p of initialFiles) {
-    const expanded = await ensureUnderPartMax(
-      p,
+  let checkedParts;
+  try {
+    await runSegment(sourcePath, path.join(outDir, "part_%03d.mp4"), segmentTime, timeoutMs, ffmpegPath, {
+      videoCodec,
+    });
+    checkedParts = await collectAndVerifyParts("part_");
+  } catch (copyErr) {
+    // M10: Fallback to H.264/AAC transcode if stream copy or keyframe-only split fails
+    const leftover = await fsp.readdir(outDir).catch(() => []);
+    await Promise.all(leftover.map((f) => fsp.rm(path.join(outDir, f), { recursive: true, force: true }).catch(() => {})));
+    await runTranscodeSegment(
+      sourcePath,
+      path.join(outDir, "xc_%03d.mp4"),
       segmentTime,
-      outDir,
-      partMaxBytes,
-      timeoutMs,
+      Math.max(timeoutMs, 20 * 60_000),
       ffmpegPath
     );
-    checkedParts.push(...expanded);
+    checkedParts = await collectAndVerifyParts("xc_");
   }
 
   const finalParts = [];
@@ -386,4 +506,70 @@ export async function splitMp4Parts({
   }
 
   return finalParts;
+}
+
+/** Generate a <=300MB (1080p max) H.264/AAC MP4 posting copy for SMM platforms. */
+export async function createPostingCopy(
+  sourcePath,
+  outPath,
+  probe,
+  {
+    targetMaxBytes = cfg.postingCopyMaxBytes,
+    ffmpegPath = cfg.ffmpegPath,
+    ffprobePath = cfg.ffprobePath,
+  } = {}
+) {
+  const dur = Math.max(1, Number(probe?.durationSec) || 1);
+  const audioKbps = 128;
+  const totalBudgetKbps = Math.floor((targetMaxBytes * 8 * 0.88) / dur / 1000);
+  const videoKbps = Math.max(250, Math.min(totalBudgetKbps - audioKbps, 6000));
+  const timeoutMs = Math.max(10 * 60_000, Math.ceil(dur * 4) * 1000);
+
+  await runChild(
+    ffmpegPath,
+    [
+      "-nostdin",
+      "-protocol_whitelist",
+      "file,pipe",
+      "-y",
+      "-i",
+      sourcePath,
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a?",
+      "-vf",
+      "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-b:v",
+      `${videoKbps}k`,
+      "-maxrate",
+      `${Math.round(videoKbps * 1.25)}k`,
+      "-bufsize",
+      `${videoKbps * 2}k`,
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-b:a",
+      `${audioKbps}k`,
+      "-movflags",
+      "+faststart",
+      outPath,
+    ],
+    { timeoutMs }
+  );
+
+  const st = await fsp.stat(outPath);
+  const outProbe = await probeVideo(outPath, { ffprobePath }).catch(() => null);
+  return {
+    path: outPath,
+    size: st.size,
+    durationSec: outProbe?.durationSec ?? probe?.durationSec ?? null,
+    width: outProbe?.width ?? probe?.width ?? null,
+    height: outProbe?.height ?? probe?.height ?? null,
+  };
 }

@@ -87,6 +87,25 @@ export function validateSafeFolderPath(folderPath) {
   return segments;
 }
 
+const folderResolveLocks = new Map();
+
+async function withFolderLock(lockKey, fn) {
+  const prev = folderResolveLocks.get(lockKey) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => (release = r));
+  const tail = prev.then(() => next).catch(() => next);
+  folderResolveLocks.set(lockKey, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (folderResolveLocks.get(lockKey) === tail) {
+      folderResolveLocks.delete(lockKey);
+    }
+  }
+}
+
 /** Ensure rootFolderId exists, is a folder, and resolve/create nested safe folderPath under it. */
 export async function resolveFolderPathUnderRoot({ rootFolderId, folderPath, ownerId }) {
   const rootFolder = await getNode(rootFolderId);
@@ -101,23 +120,38 @@ export async function resolveFolderPathUnderRoot({ rootFolderId, folderPath, own
   let currentId = rootFolder.id;
 
   for (const seg of segments) {
-    const existing = await Node.findOne({
-      parent_id: currentId,
-      type: "folder",
-      name: seg,
-      deleted_at: null,
-      $or: [{ owner_id: ownerId }, { owner_id: null }],
-    }).lean();
-    if (existing) {
-      currentId = existing.id;
-    } else {
-      const created = await createFolderNode({
-        parentId: currentId,
+    currentId = await withFolderLock(`${ownerId || "sys"}:${currentId}:${seg}`, async () => {
+      const existing = await Node.findOne({
+        parent_id: currentId,
+        type: "folder",
         name: seg,
-        ownerId,
-      });
-      currentId = created.node.id;
-    }
+        deleted_at: null,
+        $or: [{ owner_id: ownerId }, { owner_id: null }],
+      }).lean();
+      if (existing) {
+        return existing.id;
+      }
+      try {
+        const created = await createFolderNode({
+          parentId: currentId,
+          name: seg,
+          ownerId,
+        });
+        return created.node.id;
+      } catch (err) {
+        if (err?.code === 11000) {
+          const raced = await Node.findOne({
+            parent_id: currentId,
+            type: "folder",
+            name: seg,
+            deleted_at: null,
+            owner_id: ownerId,
+          }).lean();
+          if (raced) return raced.id;
+        }
+        throw err;
+      }
+    });
   }
 
   return currentId;
@@ -271,11 +305,26 @@ export async function saveApiKeyBlob({ userId, apiKeyId, sha256, size, blobId })
    ========================================================================== */
 
 export async function countActiveSessionsForKey(apiKeyId) {
+  const t = now();
+  const activeWindowCutoff = t - 30 * 60 * 1000;
   return UploadSession.countDocuments({
     api_key_id: apiKeyId,
     status: { $in: ["active", "finalizing"] },
-    expires_at: { $gt: now() },
+    expires_at: { $gt: t },
+    updated_at: { $gt: activeWindowCutoff },
   });
+}
+
+export async function getReservedSessionBytesForKey(apiKeyId) {
+  const rows = await UploadSession.find(
+    {
+      api_key_id: apiKeyId,
+      status: { $in: ["active", "finalizing"] },
+      expires_at: { $gt: now() },
+    },
+    { size: 1 }
+  ).lean();
+  return rows.reduce((sum, r) => sum + (Number(r.size) || 0), 0);
 }
 
 export async function createUploadSessionRecord(data) {
@@ -302,22 +351,39 @@ export async function listUploadSessionParts(sessionId) {
     .lean();
 }
 
-export async function enqueueVideoJob({ fileId, userId, apiKeyId = null, sourceSize, status = "queued", error = null }) {
+export async function enqueueVideoJob({
+  fileId,
+  userId,
+  apiKeyId = null,
+  sourceSize,
+  sourceSha256 = null,
+  callbackUrl = null,
+  generatePostingCopy = null,
+  status = "queued",
+  error = null,
+}) {
   const t = now();
-  const existing = await VideoJob.findOne({ file_id: fileId }).lean();
-  if (existing) return existing;
-  const doc = await new VideoJob({
-    id: uid(),
-    file_id: fileId,
-    user_id: userId,
-    api_key_id: apiKeyId,
-    source_size: sourceSize,
-    status,
-    error,
-    created_at: t,
-    updated_at: t,
-  }).save();
-  return doc.toObject();
+  const doc = await VideoJob.findOneAndUpdate(
+    { file_id: fileId },
+    {
+      $setOnInsert: {
+        id: uid(),
+        file_id: fileId,
+        user_id: userId,
+        api_key_id: apiKeyId,
+        source_size: sourceSize,
+        source_sha256: sourceSha256,
+        callback_url: callbackUrl,
+        generate_posting_copy: generatePostingCopy,
+        status,
+        error,
+        created_at: t,
+        updated_at: t,
+      },
+    },
+    { upsert: true, new: true }
+  ).lean();
+  return doc;
 }
 
 export async function getVideoJobByFileId(fileId) {
@@ -326,8 +392,27 @@ export async function getVideoJobByFileId(fileId) {
 
 export async function claimNextVideoJob(workerId, leaseMs = 10 * 60 * 1000) {
   const t = now();
+  // M13: Fail jobs whose active lease expired after exceeding max retries
+  await VideoJob.updateMany(
+    {
+      status: { $in: ["probing", "splitting", "uploading"] },
+      lease_expires_at: { $lt: t },
+      $expr: { $gt: ["$attempts", "$max_retries"] },
+    },
+    {
+      $set: {
+        status: "failed",
+        error: "Video processing failed after maximum retries (worker lease expired)",
+        locked_by: null,
+        lease_expires_at: null,
+        updated_at: t,
+      },
+    }
+  ).catch(() => {});
+
   return VideoJob.findOneAndUpdate(
     {
+      $expr: { $lte: ["$attempts", "$max_retries"] },
       $or: [
         { status: "queued" },
         {

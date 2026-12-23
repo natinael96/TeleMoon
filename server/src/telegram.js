@@ -5,7 +5,7 @@ import telegram from "telegram";
 import sessionsMod from "telegram/sessions/index.js";
 import eventsMod from "telegram/events/index.js";
 import bigInt from "big-integer";
-import { cfg } from "./config.js";
+import { applyAccountTier, cfg } from "./config.js";
 import {
   createFileNode, getSetting, setSetting,
   saveTgEntity, getTgEntity, escapeRegex, User,
@@ -139,7 +139,7 @@ export function normalizeChannelRef(input) {
   return { type: "other", ref: raw };
 }
 
-export async function initTelegram() {
+export async function initTelegram({ enableIndexer = true } = {}) {
   if (!cfg.apiId || !cfg.apiHash || (!cfg.botToken && !cfg.session)) {
     tg.error = "Telegram not configured (TG_API_ID / TG_API_HASH / TG_BOT_TOKEN or TG_SESSION)";
     console.warn(`[tg] ${tg.error} — API is up, storage is disabled.`);
@@ -160,16 +160,22 @@ export async function initTelegram() {
     await client.connect(); // pre-generated user session (see scripts/login.js)
     tg.mode = "user";
   }
-  tg.client = client;
 
+  // Learn the account's message-size limit before anything can start an upload.
+  let premium = false;
   try {
     const me = await client.getMe();
     if (me?.username) tg.botUsername = me.username;
-  } catch (_) {}
+    premium = tg.mode === "user" && Boolean(me?.premium);
+  } catch (e) {
+    console.warn("[tg] could not read account details; assuming the 2 GB limit:", e.message);
+  }
+  const limits = applyAccountTier({ premium });
+  console.log(`[tg] ${premium ? "Premium" : "standard"} account: up to ${Math.round(limits.chunkBytes / 1048576)} MB per message`);
+  tg.client = client;
 
   console.log(
-    `[tg] connected (${tg.mode}${tg.botUsername ? ` @${tg.botUsername}` : ""}). Tip: set TG_SESSION to reuse this session:\n` +
-      `TG_SESSION=${client.session.save()}`
+    `[tg] connected (${tg.mode}${tg.botUsername ? ` @${tg.botUsername}` : ""}).`
   );
 
   // Persist entities seen in raw updates (covers service events such as adding the bot/account to a group)
@@ -185,8 +191,10 @@ export async function initTelegram() {
   }, new Raw({}));
 
   // One handler covers both jobs: while no channel is linked it echoes ids
-  // (bot-mode setup aid); once linked it indexes foreign document posts.
-  client.addEventHandler(onChannelPost, new NewMessage({}));
+  // (bot-mode setup aid); once linked it indexes foreign document posts (server only).
+  if (enableIndexer) {
+    client.addEventHandler(onChannelPost, new NewMessage({}));
+  }
 
   // Channel: DB setting (linked from the UI) wins; TG_CHANNEL_ID is a seed; fallback to linked users' channels.
   const userChannelIds = await User.distinct("channel_id", { channel_id: { $nin: [null, ""] } }).catch(() => []);
@@ -225,8 +233,8 @@ async function hydrateEntity(ent) {
   return ent;
 }
 
-/** Point storage at a channel/supergroup; persists across restarts. */
-export async function setChannel(refOrEntity) {
+/** Point storage at a channel/supergroup. Only updates global default when `updateDefault` is true. */
+export async function setChannel(refOrEntity, { updateDefault = true } = {}) {
   if (!tg.client) throw err("Telegram offline", 503);
   let ent = refOrEntity;
   if (typeof ent !== "object" || !ent?.className) {
@@ -242,20 +250,21 @@ export async function setChannel(refOrEntity) {
     throw err("TeleMoon needs a channel or group — private user chats aren't supported", 400);
   }
 
-  tg.channel = ent;
-  tg.ready = true;
-  tg.error = null;
-
   const isChannel = ent.className === "Channel";
   const formattedId = isChannel ? `-100${ent.id.toString()}` : `-${ent.id.toString()}`;
   cacheVerified(tg.client, ent);
-  await setSetting("channel", formattedId);
   await persistEntity(ent);
+  if (updateDefault) {
+    tg.channel = ent;
+    tg.ready = true;
+    tg.error = null;
+    await setSetting("channel", formattedId);
+  }
   return { id: formattedId, title: ent.title || "Untitled" };
 }
 
 /** Accepts t.me/+HASH invite links, t.me/c/... channel links, t.me/name, @name, or IDs. */
-export async function connectByLink(link) {
+export async function connectByLink(link, { updateDefault = true } = {}) {
   if (!tg.client) throw err(tg.error || "Telegram offline", 503);
   const raw = String(link || "").trim();
   if (!raw) throw err("Please enter a channel link, @username, or chat ID", 400);
@@ -273,13 +282,13 @@ export async function connectByLink(link) {
     try {
       const upd = await tg.client.invoke(new Api.messages.ImportChatInvite({ hash }));
       const chat = upd.chats?.[0];
-      if (chat) return await setChannel(chat);
+      if (chat) return await setChannel(chat, { updateDefault });
     } catch (e) {
       const errMsg = e.errorMessage || e.message || "";
       if (/ALREADY_PARTICIPANT/.test(errMsg)) {
         try {
           const info = await tg.client.invoke(new Api.messages.CheckChatInvite({ hash }));
-          if (info?.chat) return await setChannel(info.chat);
+          if (info?.chat) return await setChannel(info.chat, { updateDefault });
         } catch (_) {}
         throw err(
           "You are already a participant in this chat. Please select it from your channels list below or enter its t.me/c/... link or ID.",
@@ -303,10 +312,10 @@ export async function connectByLink(link) {
   }
 
   if (parsed.type === "id" || parsed.type === "username") {
-    return await setChannel(parsed.ref);
+    return await setChannel(parsed.ref, { updateDefault });
   }
 
-  return await setChannel(raw);
+  return await setChannel(raw, { updateDefault });
 }
 
 /** Channels & groups this account has accessed (user session only). */
@@ -668,20 +677,28 @@ async function onChannelPost(ev) {
     name = String(name || `telegram_${m.id}`).replace(/[/\\]/g, "-").trim() || `telegram_${m.id}`;
     if (!size || isNaN(size)) return;
 
+    const isChan = m?.peerId?.className === "PeerChannel";
+    const postChannelId = user?.channel_id || (isChan ? `-100${cleanCid}` : `-${cleanCid}`);
     const ownerId = user ? user.id : null;
-    const { node } = await createFileNode({
-      parentId: "root",
-      name,
-      size,
-      mime,
-      ownerId,
-      parts: [{ msg_id: m.id, size }],
-    });
-    console.log(`[indexer] +${node?.name || name} (${size} B) from post ${m.id} -> root (owner: ${ownerId || "system"})`);
-    if (ownerId) {
-      emitSyncChange(ownerId, 0);
+    try {
+      const { node } = await createFileNode({
+        parentId: "root",
+        name,
+        size,
+        mime,
+        ownerId,
+        parts: [{ msg_id: m.id, size, channel_id: postChannelId }],
+        telegramPostKey: `${cleanCid}:${m.id}`,
+      });
+      console.log(`[indexer] +${node?.name || name} (${size} B) from post ${m.id} -> root (owner: ${ownerId || "system"})`);
+      if (ownerId) {
+        emitSyncChange(ownerId, 0);
+      }
+      emitSyncChange("system", 0);
+    } catch (dupErr) {
+      if (dupErr?.code === 11000) return; // Duplicate event / already indexed
+      throw dupErr;
     }
-    emitSyncChange("system", 0);
   } catch (e) {
     console.error("[indexer]", e);
   }

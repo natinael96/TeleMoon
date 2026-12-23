@@ -1,3 +1,4 @@
+import "./_setup.js";
 import assert from "node:assert";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";

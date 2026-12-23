@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, token, savedUser } from "./api.js";
+import { api, token, savedUser, refreshMediaToken, clearMediaToken } from "./api.js";
 import Auth from "./Auth.jsx";
 import Connect from "./Connect.jsx";
 import Drive from "./Drive.jsx";
@@ -63,6 +63,7 @@ export default function App() {
 
   const logout = useCallback(() => {
     api.logout().catch(() => {});
+    clearMediaToken();
     token.clear();
     savedUser.clear();
     setUser(null);
@@ -93,7 +94,15 @@ export default function App() {
       });
   }, [logout]);
 
-  useEffect(() => { if (user) refreshStatus(); }, [user, refreshStatus]);
+  useEffect(() => {
+    if (!user) return;
+    refreshStatus();
+    refreshMediaToken().catch(() => {});
+    const timer = setInterval(() => {
+      refreshMediaToken().catch(() => {});
+    }, 10 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [user, refreshStatus]);
 
   if (dropCode) {
     return <DropUpload code={dropCode} onExit={exitDrop} />;

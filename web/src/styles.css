@@ -462,6 +462,14 @@ a { color: var(--moon-deep); text-decoration: none; }
 .modal-body img, .modal-body video { max-width: 100%; max-height: 74vh; border-radius: 8px; }
 .modal-body iframe { width: 100%; height: 74vh; border: 0; border-radius: 8px; background: #fff; }
 .modal-body audio { width: 100%; }
+.segments { border-top: 1px solid var(--line); padding: 12px 14px; display: grid; gap: 8px; max-height: 30vh; overflow: auto; font-size: 0.9rem; }
+.segments.err, .segments .err { color: var(--danger); }
+.segments .mono { font-size: 0.8rem; }
+.segments a { color: var(--sky); margin-left: auto; }
+.segments-head, .segments-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.seg { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; }
+.seg:hover { border-color: var(--line-strong); }
+.seg.on { border-color: var(--moon-deep); color: var(--moon); }
 
 /* ---------- drop veil ---------- */
 .dropveil {

@@ -6,12 +6,16 @@ Drive-style web app over a private Telegram channel. Source of truth for archite
 
 ```
 Browser (React/Vite, web/) ── JSON /api ──► Express (server/src)
-                                              ├─ better-sqlite3  data/telemoon.db   (virtual FS + chunk map)
+                                              ├─ Mongoose / MongoDB  MONGODB_URI        (virtual FS + chunk map)
                                               └─ GramJS MTProto ─► private channel  (blob store, 1 part = 1 message)
 ```
 
 - `server/src/config.js` env → cfg. `db.js` schema + FS helpers + settings KV. `telegram.js` MTProto connect, channel linking (setChannel/connectByLink/listDialogs), sendDocument, streamRange, deleteMessages, channel indexer. `routes.js` all endpoints. `index.js` wiring + serves `web/dist` when built.
-- `web/src/api.js` fetch wrapper + chunked uploader (XHR per part, progress, 3× retry, cancel). `Drive.jsx` browser UI (card grid). `Connect.jsx` storage linking (paste link / pick dialog). `Auth.jsx` @handle entry. `icons.jsx` incl. MoonProgress (signature: uploads render as a waxing moon).
+- `server/src/uploads.js` web/drop/Flutter upload pipeline (small parts → chunk files → Telegram in the background). `v1.js` API-key uploads. `video-jobs.js` queues playable-segment jobs, `worker.js` (own process) runs them with `ffmpeg.js`.
+- `web/src/api.js` fetch wrapper. `upload.js` resumable uploader (part retry, pause, resume, cancel). `VideoSegments.jsx` playable parts in the preview. `Drive.jsx` browser UI (card grid). `Connect.jsx` storage linking (paste link / pick dialog). `Auth.jsx` @handle entry. `icons.jsx` incl. MoonProgress (signature: uploads render as a waxing moon).
+- `app/lib/` Flutter app (desktop + mobile). `api_service.dart` session + API. `chunked_upload.dart` resumable part uploader, used by all three upload paths. `upload_queue.dart` drive uploads. `sync/`: `sync_engine.dart` (one `_SyncRun` per sync), `planner.dart` (pure decisions), `scanner.dart`, `sync_db.dart`, `sync_setup.dart` (folder choice). `widgets/drive_actions.dart` uploads box, file sheet, playable parts.
+- `server/test/app-server.js` the real API with an in-memory Telegram; `npm run test:app` runs all app tests against it.
+- `docs/UPLOADS.md` how uploads work, web and API, with a runnable example. `docs/API_V1.md` API reference.
 - `design-principle.md` (repo root) is the design source of truth — check every UI change against it.
 
 ## Invariants — do not break
@@ -20,9 +24,12 @@ Browser (React/Vite, web/) ── JSON /api ──► Express (server/src)
 2. **Caption protocol**: every TeleMoon-authored part message starts `tm1;f=<name>;p=<i>/<n>`. The indexer skips `tm1;`-prefixed posts; foreign document posts get indexed into `/Telegram Inbox` as single-chunk files. Changing the prefix breaks self/foreign discrimination.
 3. **MTProto alignment**: `iterDownload` offset must be 4096-aligned, `requestSize` 4096-multiple ≤1 MB. `streamRange` over-fetches to the boundary and trims — keep that logic if touching downloads.
 4. **`node.size` = Σ chunk sizes.** `complete` endpoint enforces; Range math depends on it.
-5. **Parts ≤ 2 GB (bot) / 4 GB (premium user session).** `CHUNK_MB` clamped at 1900 in bot mode default; server clamps regardless of client.
-6. **DB is the only map** from names to message ids. Backup = copy `data/` (WAL: use `sqlite3 .backup` or stop server).
-7. **Linked channel lives in DB** (`settings.channel`, "-100…" string), set from the UI; `TG_CHANNEL_ID` env is only a first-boot seed. Switching channels does NOT migrate previously stored files — their chunks stay in the old channel and downloads for them will 502.
+5. **One message ≤ 2 GB (bot/normal account) / 4 GB (Premium).** `applyAccountTier()` sets `cfg.chunkBytes` and `cfg.partMaxBytes` (1900/3900 MB ceilings) from the signed-in account; env values can only lower them. Read them from `cfg` at call time, never copy them at import.
+6. **DB is the only map** from names to message ids. Back up MongoDB (`MONGODB_URI` / Atlas snapshots or `mongodump`).
+7. **Chunks store their own `channel_id`.** Switching channels updates `User.channel_id` while older chunks still stream from the channel ID recorded on each `Chunk`.
+8. **Part ≠ chunk.** Clients slice by the `chunkSize` in the upload response, which is the small part size (`UPLOAD_PART_BYTES`). `Upload.chunk_size` is the Telegram message size and must stay a multiple of `Upload.part_size`.
+9. **Web and drop videos get no public links.** The worker only creates shares for jobs with an `api_key_id`.
+10. **App sync notes belong to one account and one folder** (`scope_account`, `scope_root` in the sync DB). When either changes, or the folder is missing, forget the notes; never read absent files as deletes. Names the scanner ignores must not be mirrored, for the same reason.
 
 ## API surface (all under /api, Bearer JWT; `?t=` accepted for content URLs)
 
@@ -36,16 +43,18 @@ POST /folders {parentId,name}
 PATCH /nodes/:id {name?|parentId?}             rename/move; cycle-checked
 DELETE /nodes/:id                              recursive + deletes TG messages (revoke)
 GET  /search?q=
-POST /uploads {name,size,mime,parentId} → {id,chunkSize}
-PUT  /uploads/:id/parts/:idx   raw body → tmp file → sendFile → msg_id (retry-safe: replaces old msg)
-POST /uploads/:id/complete → file node        (validates count + Σsize)
+POST /uploads {name,size,mime,parentId} → {id,chunkSize,totalParts}   (chunkSize = part size)
+PUT  /uploads/:id/parts/:idx   raw body → chunk file on disk; full chunks go to Telegram in the background
+GET  /uploads/:id              status, missing parts, throttle; restarts unfinished work after a server restart
+POST /uploads/:id/complete → file node (or 202 with Prefer: respond-async)
 DELETE /uploads/:id                            abort, purge sent parts
 GET  /files/:id/content[?dl=1]                 streams; full Range support across chunk boundaries; HEAD ok
+GET|POST /files/:id/segments                   playable MP4 parts of a large video; POST starts or retries splitting
 ```
 
 ## Env
 
-`TG_API_ID` `TG_API_HASH` `TG_BOT_TOKEN` (bot mode) | `TG_SESSION` (user mode via `npm run login`, premium → 4 GB; required for invite-link joins + dialog list) · `TG_CHANNEL_ID` (optional seed; the UI-linked channel in `settings` wins) · `PORT` `DATA_DIR` `JWT_SECRET` `CHUNK_MB` (≤1900).
+`TG_API_ID` `TG_API_HASH` `TG_BOT_TOKEN` (bot mode) | `TG_SESSION` (user mode via `npm run login`, premium → 4 GB; required for invite-link joins + dialog list) · `TG_CHANNEL_ID` (optional seed; the UI-linked channel in `settings` wins) · `PORT` `DATA_DIR` `JWT_SECRET` `CHUNK_MB` (default 1536, or 3900 on Premium) `PART_MAX_BYTES` `UPLOAD_PART_BYTES` (16 MB).
 
 ## Ops runbook
 
@@ -54,7 +63,7 @@ GET  /files/:id/content[?dl=1]                 streams; full Range support acros
 - **Session churn**: bot re-auths each boot; to pin, copy the logged `TG_SESSION=` into env.
 - **FLOOD_WAIT**: GramJS auto-sleeps on short waits. Symptom of hammering: parallel transfers stall — transfers are deliberately serialized client-side.
 - **Message deleted in Telegram by hand** → download 502 for that chunk. No repair tool yet (roadmap).
-- Temp parts land in `DATA_DIR/tmp`, removed after send; crash leftovers are safe to delete.
+- Chunk files land in `TMP_DIR/uploads/<id>`, removed after send; idle uploads are purged after 24 h. Expect 2–3 × `CHUNK_MB` per running upload, plus 2.5 × the source while a video is split.
 
 ## Design tokens (web)
 
@@ -70,6 +79,13 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 - 2026-07-19 No-signup auth: single `/auth/enter` with Telegram-style `@handle` + password; unknown handle = claimed on the spot. Email/name dropped; old DBs migrate handle = email local part.
 - 2026-07-19 Channel linking moved into the app (paste t.me/+ link or pick from dialogs), persisted in `settings` table. Requires user session for joins/dialogs; bot mode connects by @name/-100 id only. Channels/supergroups only (`className === "Channel"`).
 - 2026-07-19 Drive UI switched from table rows to card grid ("simple boxes"); `design-principle.md` added as the design contract for all pages.
+- 2026-12-23 Web, drop and Flutter uploads send 16 MB parts instead of whole 1.5 GB chunks (Node cuts requests off at 5 minutes). Chunks are sent while the upload runs, so disk use stays bounded.
+- 2026-12-23 Message size follows the Telegram account (Premium detected at sign-in).
+- 2026-12-23 Web videos over one message keep the original and also get playable segments; no posting copy, no public links.
+- 2026-12-23 API sessions: `updated_at` is a heartbeat while `finalizing` (stale after 5 min → `failed`, retryable); one finalize run per session; segment/poster links expire with the original's API link (`syncDerivedShares`).
+- 2026-12-23 Unique blob index `(user_id, sha256, size)` for verified blobs now actually builds (it mixed `sparse` with a partial filter). Refused indexes are logged as `[db] index on …`; check duplicates with `node server/scripts/check-duplicate-blobs.js` (read-only).
+- 2026-12-23 App sync rewritten after live tests showed it could empty the drive (changed or missing sync folder, untrack + free space, ignored names). It now follows renames and moves both ways, keeps going past a bad file, and never deletes a local folder that still holds unsynced work. Syncing by itself is opt-in ("Keep in sync"), because it copies everything tracked to the device.
+- 2026-12-23 App keeps the single `/auth/enter` door; a newly claimed handle is announced, a refused session leads back to login, and changing server drops the session.
 
 ## Roadmap
 
@@ -78,5 +94,5 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 3. Thumbnails (Telegram already stores doc thumbs — fetch small size).
 4. Repair/scan tool: verify all chunk msgs exist; re-index full channel history (`client.iterMessages`).
 5. Per-user root folders + quotas; trash with delayed purge.
-6. tus-style resumable uploads across page reloads (parts table already supports it — needs client persistence).
+6. ~~Resumable uploads across page reloads~~ done 2026-12-23 (`web/src/upload.js`).
 7. PWA + background upload via service worker.

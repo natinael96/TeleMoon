@@ -3,8 +3,28 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config();
-dotenv.config({ path: path.resolve(__dirname, "../.env") });
+if (process.env.NODE_ENV !== "test") {
+  dotenv.config();
+  dotenv.config({ path: path.resolve(__dirname, "../.env") });
+}
+
+const WEAK_SECRETS = new Set([
+  "dev-secret-change-me",
+  "change-me",
+  "changeme",
+  "secret",
+  "your-secret",
+]);
+
+function readJwtSecret() {
+  const s = String(process.env.JWT_SECRET || "").trim();
+  if (!s || s.length < 32 || WEAK_SECRETS.has(s.toLowerCase())) {
+    throw new Error(
+      "JWT_SECRET must be set to a random string of at least 32 characters (not the example placeholder)"
+    );
+  }
+  return s;
+}
 
 const num = (v, d) => {
   if (v === undefined || v === "") return d;
@@ -31,18 +51,27 @@ const adminHandles = String(process.env.ADMIN_HANDLES || "")
   .map((s) => s.trim().replace(/^@/, "").toLowerCase())
   .filter(Boolean);
 
-const partMaxBytes = Math.max(
-  10 * MB,
-  Math.min(num(process.env.PART_MAX_BYTES, 1900 * MB), 3900 * MB)
-);
+/**
+ * Telegram's per-message ceiling depends on the account the server is signed in with:
+ * 2 GB for bots and normal accounts, 4 GB for Premium. We stay ~100 MB under each.
+ */
+export const NORMAL_MESSAGE_BYTES = 1900 * MB;
+export const PREMIUM_MESSAGE_BYTES = 3900 * MB;
 
-const rawStorageChunkBytes = Math.min(num(process.env.CHUNK_MB, 1536), 1900) * MB;
+function messageLimits(premium) {
+  const ceiling = premium ? PREMIUM_MESSAGE_BYTES : NORMAL_MESSAGE_BYTES;
+  const partMaxBytes = Math.max(10 * MB, Math.min(num(process.env.PART_MAX_BYTES, ceiling), ceiling));
+  const wanted = num(process.env.CHUNK_MB, premium ? ceiling / MB : 1536) * MB;
+  return { chunkBytes: Math.max(MB, Math.min(wanted, partMaxBytes)), partMaxBytes };
+}
+
+const initialLimits = messageLimits(false); // until Telegram tells us what the account is
 
 export const cfg = {
   port: num(process.env.PORT, 8080),
   dataDir,
   tmpDir,
-  jwtSecret: process.env.JWT_SECRET || "dev-secret-change-me",
+  jwtSecret: readJwtSecret(),
   mongoUri: process.env.MONGODB_URI || "",
   publicUrl: (process.env.PUBLIC_URL || "").trim().replace(/\/+$/, ""),
 
@@ -53,8 +82,9 @@ export const cfg = {
   session: process.env.TG_SESSION || "", // optional: reuse a saved session (or a premium user session)
   channel: process.env.TG_CHANNEL_ID || "", // "-100xxxxxxxxxx" or "@username"
 
-  // Storage chunking. Telegram hard cap: 2 GB/message via bot MTProto, 4 GB via premium user session.
-  chunkBytes: Math.min(rawStorageChunkBytes, partMaxBytes),
+  // Storage chunking. Both limits are recalculated by applyAccountTier() after sign-in.
+  premium: false,
+  chunkBytes: initialLimits.chunkBytes,
 
   // API upload limits & parts
   maxUploadBytes: Math.max(MB, num(process.env.MAX_UPLOAD_BYTES, 20 * GB)),
@@ -62,7 +92,7 @@ export const cfg = {
     MB,
     Math.min(num(process.env.UPLOAD_PART_BYTES, 16 * MB), 64 * MB)
   ),
-  partMaxBytes,
+  partMaxBytes: initialLimits.partMaxBytes,
   directUploadMaxBytes: Math.max(
     MB,
     Math.min(num(process.env.DIRECT_UPLOAD_MAX_BYTES, 90 * MB), 100 * MB)
@@ -72,22 +102,30 @@ export const cfg = {
     num(process.env.VIDEO_PROCESS_MAX_BYTES, 20 * GB)
   ),
 
+  // Auth & signup gating
+  inviteCode: String(process.env.INVITE_CODE || "").trim(),
+  allowSignup: process.env.ALLOW_SIGNUP === "true",
+
   // API keys & rate limits
   corsAllowedOrigins,
   apiKeyRateLimitRpm: Math.max(1, num(process.env.API_KEY_RATE_LIMIT_RPM, 120)),
   apiKeyMaxConcurrentSessions: Math.max(
     1,
-    num(process.env.API_KEY_MAX_CONCURRENT_SESSIONS, 10)
+    num(process.env.API_KEY_MAX_CONCURRENT_SESSIONS, 20)
   ),
   apiKeyMaxBytesPerDay: Math.max(
     MB,
     num(process.env.API_KEY_MAX_BYTES_PER_DAY, 50 * GB)
   ),
+  dropMaxFilesPerLink: Math.max(1, num(process.env.DROP_MAX_FILES_PER_LINK, 100)),
+  dropMaxBytes: Math.max(MB, num(process.env.DROP_MAX_BYTES, 20 * GB)),
   adminHandles,
 
   // Video processing worker
   ffmpegPath: (process.env.FFMPEG_PATH || "ffmpeg").trim(),
   ffprobePath: (process.env.FFPROBE_PATH || "ffprobe").trim(),
+  postingCopyMaxBytes: Math.max(10 * MB, num(process.env.POSTING_COPY_MAX_BYTES, 300 * MB)),
+  webhookSecret: String(process.env.WEBHOOK_SECRET || "").trim(),
   workerConcurrency: Math.max(1, Math.min(num(process.env.WORKER_CONCURRENCY, 1), 4)),
   disableWorkerSpawn: process.env.DISABLE_WORKER_SPAWN === "1" || process.env.DISABLE_WORKER_SPAWN === "true",
 
@@ -102,3 +140,16 @@ export const cfg = {
   pingIntervalMin: num(process.env.PING_INTERVAL_MIN, 10),
   pingEnabled: process.env.PING_ENABLED !== "false",
 };
+
+/** Set message-size limits from the signed-in Telegram account. Bots are never Premium. */
+export function applyAccountTier({ premium = false } = {}) {
+  const limits = messageLimits(premium);
+  Object.assign(cfg, limits, { premium });
+  if (num(process.env.CHUNK_MB, 0) * MB > limits.chunkBytes) {
+    console.warn(`[config] CHUNK_MB is above what this Telegram account allows; using ${limits.chunkBytes / MB} MB`);
+  }
+  if (num(process.env.PART_MAX_BYTES, 0) > limits.partMaxBytes) {
+    console.warn(`[config] PART_MAX_BYTES is above what this Telegram account allows; using ${limits.partMaxBytes / MB} MB`);
+  }
+  return limits;
+}

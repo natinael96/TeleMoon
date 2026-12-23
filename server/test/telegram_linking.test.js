@@ -1,3 +1,4 @@
+import "./_setup.js";
 import assert from "node:assert";
 import http from "node:http";
 import express from "express";
@@ -185,6 +186,7 @@ try {
   assert.equal(signup.status, 201);
   const token = signup.data.token;
   createdUserId = signup.data.user.id;
+  await User.updateOne({ id: createdUserId }, { $set: { is_admin: true } });
 
   const connOk = await req("POST", "/tg/connect", { link: `https://t.me/c/${testChanId}/35` }, token);
   assert.equal(connOk.status, 200);

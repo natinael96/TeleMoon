@@ -3,8 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import mongoose from "mongoose";
 import { cfg } from "./config.js";
 import { connectDB } from "./db.js";
+import { getDiskStats } from "./ffmpeg.js";
 import { api } from "./routes.js";
 import { initTelegram, tg } from "./telegram.js";
 import { startBackgroundJobs } from "./jobs.js";
@@ -45,24 +47,45 @@ function spawnWorkerProcess() {
 (async () => {
   await connectDB();
 
+  if (process.env.NODE_ENV === "production" && !cfg.publicUrl) {
+    console.warn("[config] PUBLIC_URL is unset in production; shared links will rely on request Host headers.");
+  }
+
   const app = express();
   app.use(express.json({ limit: "2mb" })); // metadata only; parts are raw streams
 
-  // Auto-learn public URL for self-ping keep-alive
+  // Auto-learn public URL for self-ping keep-alive (only when PUBLIC_URL not explicitly pinned)
   app.use((req, _res, next) => {
-    const host = req.headers.host;
-    if (host && !host.includes("localhost") && !host.includes("127.0.0.1") && !host.includes("0.0.0.0")) {
-      const proto = req.headers["x-forwarded-proto"] || (req.secure ? "https" : "http");
-      learnPublicUrl(`${proto}://${host}`);
+    if (!cfg.publicUrl) {
+      const host = req.headers.host;
+      if (host && !host.includes("localhost") && !host.includes("127.0.0.1") && !host.includes("0.0.0.0")) {
+        const proto = req.headers["x-forwarded-proto"] || (req.secure ? "https" : "http");
+        learnPublicUrl(`${proto}://${host}`);
+      }
     }
     next();
   });
 
-  // Lightweight health check & uptime monitor endpoints
-  app.get(["/ping", "/health"], (_req, res) => {
+  // Lightweight ping for keep-alive + full dependency healthcheck
+  app.get("/ping", (_req, res) => {
     res.status(200).json({
       status: "ok",
       service: "TeleMoon",
+      time: Date.now(),
+      uptime: Math.floor(process.uptime()),
+    });
+  });
+
+  app.get("/health", async (_req, res) => {
+    const dbConnected = mongoose.connection.readyState === 1;
+    const disk = await getDiskStats(cfg.tmpDir).catch(() => ({ freeBytes: 0, totalBytes: 0 }));
+    const ok = dbConnected;
+    res.status(ok ? 200 : 503).json({
+      status: ok ? "ok" : "degraded",
+      service: "TeleMoon",
+      db: dbConnected ? "connected" : "disconnected",
+      telegram: tg.ready ? "connected" : tg.client ? "client_only" : "offline",
+      tmpDiskFreeBytes: disk.freeBytes,
       time: Date.now(),
       uptime: Math.floor(process.uptime()),
     });
@@ -79,6 +102,12 @@ function spawnWorkerProcess() {
       res.sendFile(path.join(dist, "index.html"));
     });
   }
+
+  app.use((err, _req, res, _next) => {
+    console.error("[server error]", err);
+    if (res.headersSent) return;
+    res.status(err?.status || 500).json({ error: err?.message || "Internal server error" });
+  });
 
   app.listen(cfg.port, () =>
     console.log(`TeleMoon server → http://localhost:${cfg.port}`)
