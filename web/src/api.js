@@ -1,8 +1,23 @@
+import { chunkedUpload } from "./upload.js";
+
 export const token = {
   get: () => localStorage.getItem("tm_token") || "",
   set: (t) => localStorage.setItem("tm_token", t),
   clear: () => localStorage.removeItem("tm_token"),
 };
+let _mediaToken = "";
+export function clearMediaToken() {
+  _mediaToken = "";
+}
+export async function refreshMediaToken() {
+  if (!token.get()) {
+    _mediaToken = "";
+    return "";
+  }
+  const data = await j("GET", "/api/auth/media-token");
+  _mediaToken = data?.mediaToken || "";
+  return _mediaToken;
+}
 export const savedUser = {
   get: () => { try { return JSON.parse(localStorage.getItem("tm_user")); } catch { return null; } },
   set: (u) => localStorage.setItem("tm_user", JSON.stringify(u)),
@@ -31,6 +46,9 @@ export const api = {
   enter: (b) => j("POST", "/api/auth/enter", b),
   me: () => j("GET", "/api/auth/me"),
   logout: () => j("POST", "/api/auth/logout").catch(() => ({})),
+  mediaToken: () => j("GET", "/api/auth/media-token"),
+  startTelegramLink: () => j("POST", "/api/tg/link", {}),
+  telegramLink: () => j("GET", "/api/tg/link"),
   dialogs: () => j("GET", "/api/tg/dialogs"),
   connect: (link) => j("POST", "/api/tg/connect", { link }),
   saveChannel: (channel_id) => j("POST", "/api/user/channel", { channel_id }),
@@ -40,9 +58,8 @@ export const api = {
   move: (id, parentId) => j("PATCH", `/api/nodes/${id}`, { parentId }),
   del: (id) => j("DELETE", `/api/nodes/${id}`),
   search: (q) => j("GET", `/api/search?q=${encodeURIComponent(q)}`),
-  createUpload: (b) => j("POST", "/api/uploads", b),
-  completeUpload: (id) => j("POST", `/api/uploads/${id}/complete`),
-  abortUpload: (id) => j("DELETE", `/api/uploads/${id}`),
+  segments: (id) => j("GET", `/api/files/${id}/segments`),
+  splitVideo: (id) => j("POST", `/api/files/${id}/segments`),
   share: (id) => j("POST", `/api/nodes/${id}/share`),
   autoOrganize: (folderId) => j("POST", `/api/folders/${folderId}/auto-organize`),
   folderTree: () => j("GET", "/api/folders/tree"),
@@ -52,6 +69,10 @@ export const api = {
   createDropLink: (folderId, b) => j("POST", `/api/folders/${folderId}/drop-links`, b),
   updateDropLink: (id, b) => j("PATCH", `/api/drop-links/${id}`, b),
   deleteDropLink: (id) => j("DELETE", `/api/drop-links/${id}`),
+  getApiKeys: () => j("GET", "/api/api-keys"),
+  createApiKey: (b) => j("POST", "/api/api-keys", b),
+  revokeApiKey: (id) => j("DELETE", `/api/api-keys/${id}`),
+  hostCheck: () => j("GET", "/api/admin/host-check"),
   ping: () => j("GET", "/api/ping"),
   keepAlive: () => j("GET", "/api/keep-alive"),
   triggerPing: () => j("POST", "/api/keep-alive", { action: "ping" }),
@@ -73,8 +94,9 @@ export const api = {
     return data;
   },
   fileUrl: (id, dl = false) =>
-    `/api/files/${id}/content?t=${encodeURIComponent(token.get())}${dl ? "&dl=1" : ""}`,
-  folderZipUrl: (id) => `/api/folders/${id}/download?t=${encodeURIComponent(token.get())}`,
+    `/api/files/${id}/content?t=${encodeURIComponent(_mediaToken || token.get())}${dl ? "&dl=1" : ""}`,
+  folderZipUrl: (id) =>
+    `/api/folders/${id}/download?t=${encodeURIComponent(_mediaToken || token.get())}`,
   downloadBlob: async (url) => {
     const res = await fetch(url, {
       headers: {
@@ -95,136 +117,25 @@ export const api = {
   },
 };
 
-function putPart(uploadId, idx, blob, onProgress, handle) {
-  return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest();
-    handle.xhr = x;
-    x.open("PUT", `/api/uploads/${uploadId}/parts/${idx}`);
-    x.setRequestHeader("Authorization", "Bearer " + token.get());
-    x.upload.onprogress = (e) => onProgress(e.loaded);
-    x.onload = () => {
-      if (x.status < 300) resolve();
-      else {
-        let msg = "part upload failed";
-        try { msg = JSON.parse(x.responseText).error || msg; } catch {}
-        reject(new Error(msg));
-      }
-    };
-    x.onerror = () => reject(new Error("network error"));
-    x.onabort = () => reject(Object.assign(new Error("cancelled"), { cancelled: true }));
-    x.send(blob);
+/** Upload into a folder. handle.cancelled + handle.xhr.abort() cancels and cleans up. */
+export function uploadFile(file, parentId, onProgress, handle = {}) {
+  return chunkedUpload({
+    base: "/api/uploads",
+    headers: () => ({ Authorization: "Bearer " + token.get() }),
+    body: { name: file.name, size: file.size, mime: file.type || null, parentId },
+    resumeKey: `${savedUser.get()?.id || ""}:${parentId}`,
+    file, onProgress, handle,
   });
 }
 
-/**
- * Slice the file client-side and ship parts sequentially.
- * onProgress({loaded,total,part,parts}); handle.cancel() aborts + cleans up.
- */
-export async function uploadFile(file, parentId, onProgress, handle = {}) {
-  const { id, chunkSize } = await api.createUpload({
-    name: file.name, size: file.size, mime: file.type || null, parentId,
+export function uploadFileToDrop(code, ticket, file, onProgress, handle = {}) {
+  let current = ticket;
+  return chunkedUpload({
+    base: `/api/drop/${encodeURIComponent(code)}/uploads`,
+    headers: () => ({ "X-Drop-Ticket": current }),
+    onReply: (r) => { if (r.ticket) current = r.ticket; },
+    body: { name: file.name, size: file.size, mime: file.type || null },
+    resumeKey: `drop:${code}`,
+    file, onProgress, handle,
   });
-  handle.uploadId = id;
-  const parts = file.size === 0 ? 0 : Math.ceil(file.size / chunkSize);
-  let done = 0;
-  try {
-    for (let i = 0; i < parts; i++) {
-      if (handle.cancelled) throw Object.assign(new Error("cancelled"), { cancelled: true });
-      const blob = file.slice(i * chunkSize, Math.min((i + 1) * chunkSize, file.size));
-      let attempt = 0;
-      for (;;) {
-        try {
-          await putPart(id, i, blob, (loaded) =>
-            onProgress({ loaded: done + loaded, total: file.size, part: i + 1, parts }), handle);
-          break;
-        } catch (e) {
-          if (e.cancelled || ++attempt >= 3) throw e;
-          await new Promise((r) => setTimeout(r, 1500 * attempt)); // retry part
-        }
-      }
-      done += blob.size;
-      onProgress({ loaded: done, total: file.size, part: i + 1, parts });
-    }
-    return await api.completeUpload(id);
-  } catch (e) {
-    api.abortUpload(id).catch(() => {});
-    throw e;
-  }
-}
-
-function putDropPart(code, ticket, uploadId, idx, blob, onProgress, handle) {
-  return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest();
-    handle.xhr = x;
-    x.open("PUT", `/api/drop/${encodeURIComponent(code)}/uploads/${uploadId}/parts/${idx}`);
-    x.setRequestHeader("X-Drop-Ticket", ticket);
-    x.upload.onprogress = (e) => onProgress(e.loaded);
-    x.onload = () => {
-      if (x.status < 300) resolve();
-      else {
-        let msg = "part upload failed";
-        try { msg = JSON.parse(x.responseText).error || msg; } catch {}
-        reject(new Error(msg));
-      }
-    };
-    x.onerror = () => reject(new Error("network error"));
-    x.onabort = () => reject(Object.assign(new Error("cancelled"), { cancelled: true }));
-    x.send(blob);
-  });
-}
-
-export async function uploadFileToDrop(code, ticket, file, onProgress, handle = {}) {
-  const res = await fetch(`/api/drop/${encodeURIComponent(code)}/uploads`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Drop-Ticket": ticket,
-    },
-    body: JSON.stringify({
-      name: file.name,
-      size: file.size,
-      mime: file.type || null,
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Failed to start upload");
-  const { id, chunkSize } = data;
-  handle.uploadId = id;
-  const parts = file.size === 0 ? 0 : Math.ceil(file.size / chunkSize);
-  let done = 0;
-  try {
-    for (let i = 0; i < parts; i++) {
-      if (handle.cancelled) throw Object.assign(new Error("cancelled"), { cancelled: true });
-      const blob = file.slice(i * chunkSize, Math.min((i + 1) * chunkSize, file.size));
-      let attempt = 0;
-      for (;;) {
-        try {
-          await putDropPart(code, ticket, id, i, blob, (loaded) =>
-            onProgress({ loaded: done + loaded, total: file.size, part: i + 1, parts }), handle);
-          break;
-        } catch (e) {
-          if (e.cancelled || ++attempt >= 3) throw e;
-          await new Promise((r) => setTimeout(r, 1500 * attempt));
-        }
-      }
-      done += blob.size;
-      onProgress({ loaded: done, total: file.size, part: i + 1, parts });
-    }
-    const compRes = await fetch(`/api/drop/${encodeURIComponent(code)}/uploads/${id}/complete`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Drop-Ticket": ticket,
-      },
-    });
-    const compData = await compRes.json().catch(() => ({}));
-    if (!compRes.ok) throw new Error(compData.error || "Failed to complete upload");
-    return compData.node;
-  } catch (e) {
-    fetch(`/api/drop/${encodeURIComponent(code)}/uploads/${id}`, {
-      method: "DELETE",
-      headers: { "X-Drop-Ticket": ticket },
-    }).catch(() => {});
-    throw e;
-  }
 }

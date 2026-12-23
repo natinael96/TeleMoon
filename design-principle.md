@@ -63,10 +63,14 @@ The moon/night metaphor is used sparingly, in microcopy only.
 ## 8. Per-page checklists
 
 **Enter (Auth)** — one box, centered. Crescent + wordmark, one-line promise,
-`@handle` + password, one gold button. No tabs, no second mode.
+`@handle` + password, one gold button. Signing up is a clearly labelled second
+choice ("Sign up"), never something that happens by mistyping a name. The
+sign-up form says it is step 1 of 2; connecting Telegram is step 2.
 
-**Link storage (Connect)** — one hero box with the paste-a-link input and one
-gold Connect button. Below, the user's channels/groups as a grid of simple
+**Link storage (Connect)** — one hero box: three short steps and one gold
+"Connect Telegram" button that opens the bot. Pasting a link or id is an extra
+for the server's admins, below and not gold. With a user session instead of a
+bot, the paste-a-link input is the hero. Below it, the user's channels/groups as a grid of simple
 boxes (title, `@name` or "private", channel/group tag); the current one is
 gold-bordered. Guidance (bot mode, offline) replaces the grid as a quiet box,
 never a wall of text.

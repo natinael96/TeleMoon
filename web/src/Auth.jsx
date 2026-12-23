@@ -13,7 +13,7 @@ export default function Auth({ onAuth, onOpenDrop }) {
   const [handle, setHandle] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [telegramId, setTelegramId] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
   const [dropInput, setDropInput] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
@@ -68,7 +68,7 @@ export default function Auth({ onAuth, onOpenDrop }) {
         res = await api.signup({
           handle: cleanHandle,
           password,
-          telegramId: telegramId.trim().replace(/^@/, "") || null,
+          inviteCode: inviteCode.trim() || undefined,
         });
       } else {
         res = await api.login({
@@ -145,7 +145,7 @@ export default function Auth({ onAuth, onOpenDrop }) {
           <p className="auth-sub">
             {mode === "login"
               ? "Sign in to access your Telegram-backed drive."
-              : "Create an account for unlimited private storage."}
+              : "Step 1 of 2: pick a name and password. Next you connect Telegram."}
           </p>
 
           <label>
@@ -164,22 +164,6 @@ export default function Auth({ onAuth, onOpenDrop }) {
               />
             </div>
           </label>
-
-          {mode === "signup" && (
-            <label>
-              Telegram Username <span className="dim">(optional, for recovery & pairing)</span>
-              <div className="at-field">
-                <span aria-hidden="true">@</span>
-                <input
-                  value={telegramId}
-                  placeholder="telegram_user"
-                  onChange={(e) => setTelegramId(e.target.value.replace(/^@/, ""))}
-                  spellCheck={false}
-                  autoCapitalize="none"
-                />
-              </div>
-            </label>
-          )}
 
           <label>
             Password
@@ -209,9 +193,19 @@ export default function Auth({ onAuth, onOpenDrop }) {
             </label>
           )}
 
+          {mode === "signup" && pubStatus?.signup === "invite" && (
+            <label>
+              Invite code
+              <input value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} required autoComplete="off" spellCheck={false} />
+            </label>
+          )}
+
+          {mode === "signup" && pubStatus?.signup === "closed" && (
+            <p className="auth-err" role="status">This server is not taking new accounts right now.</p>
+          )}
           {err && <p className="auth-err" role="alert">{err}</p>}
 
-          <button className="btn btn-moon" disabled={busy}>
+          <button className="btn btn-moon" disabled={busy || (mode === "signup" && pubStatus?.signup === "closed")}>
             {busy ? "One moment…" : mode === "login" ? "Log In" : "Create Account"}
           </button>
 
@@ -232,6 +226,10 @@ export default function Auth({ onAuth, onOpenDrop }) {
               </p>
             )}
           </div>
+
+          <p className="dim" style={{ textAlign: "center", margin: "10px 0 0", fontSize: "0.85rem" }}>
+            <a href="https://github.com/eyuelkebede20/TeleMoon/releases" target="_blank" rel="noreferrer">Get the app for Windows and Android</a>
+          </p>
 
           {onOpenDrop && (
             <div style={{ marginTop: 14, paddingTop: 14, borderTop: "1px solid var(--line)", textAlign: "center" }}>

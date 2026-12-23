@@ -43,6 +43,25 @@ Living log of architecture decisions (ADRs), ecosystem library evaluations, edge
 
 ---
 
+## 2026-12-19 — API Uploads, >4 GB Streaming, and FFmpeg Worker
+
+**Goal:** Enable external API uploads (`POST /api/v1/upload-sessions`, `POST /api/v1/upload`), scoped API keys, public Range-capable share URLs, admin host diagnostics, and background `ffmpeg` video splitting into Telegram-sized playable MP4 parts.
+
+### Edge cases & gotchas discovered
+
+1. **`ffprobe` rejects `-nostdin`:**
+   - `ffmpeg` requires `-nostdin` so background processes never block on stdin, whereas `ffprobe` does not have a `-nostdin` option (`Failed to set value '-protocol_whitelist' for option 'nostdin'`). Always spawn `ffprobe` with `stdio: ["ignore", "pipe", "pipe"]` and `-protocol_whitelist file,pipe` without `-nostdin`.
+2. **0-indexed segment rename collision:**
+   - `ffmpeg -f segment` outputs `part_000.mp4`, `part_001.mp4`, `part_002.mp4` (0-indexed). Renaming them sequentially to 1-indexed `part_001.mp4`, `part_002.mp4` in-place overwrote `part_001.mp4` before it was processed (`ENOENT` on the last part). Normalizing final segment filenames to a distinct `segment_001.mp4` prefix eliminates any collision.
+3. **Cloudflare 100 MB body limit & 100 s timeout:**
+   - Cloudflare Free/Pro enforces 100 MB per HTTP request and closes responses after 100 s without output. Defaulting `UPLOAD_PART_BYTES` to 16 MB, capping `DIRECT_UPLOAD_MAX_BYTES` at 90 MB, and supporting `Prefer: respond-async` (`202` + poll `GET /api/v1/upload-sessions/:id`) keeps multi-GB uploads safe behind Cloudflare.
+
+### Decision
+
+- Built zero-dependency streaming upload/worker modules (`api-db.js`, `v1.js`, `ffmpeg.js`, `worker.js`) using Node built-ins (`node:crypto`, `node:child_process`, `node:fs/promises`) and `fs.statfs` for the `2.5 × source_size` disk check.
+
+---
+
 ## 2026-11-10 — Auth Separation, Channel Linking Trap & Stale Session Remediation
 
 **Goal:** Separate Login and Sign-up flows, restore interactive canvas animation in dark blue, fix channel linking trap, and resolve 401/404 session verification errors.

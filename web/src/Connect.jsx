@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, savedUser } from "./api.js";
 import { useTheme } from "./theme.js";
+import ConnectTelegram from "./ConnectTelegram.jsx";
 import { Crescent, LinkIcon, MegaphoneIcon, UsersIcon, SunIcon, MoonIcon } from "./icons.jsx";
 
 // Link a storage channel: paste a private t.me/+… link (user session joins it),
@@ -13,26 +14,27 @@ export default function Connect({ status, user, canSkip, onDone, onLogout, onUse
   const [dialogs, setDialogs] = useState(null);
   const [dlgErr, setDlgErr] = useState("");
   const offline = !status.mode; // no Telegram client at all
+  const isAdmin = !!user?.is_admin; // pasting any channel is for the server's admins only
+
+  function connected(channelId) {
+    const updatedUser = { ...(savedUser.get() || user), channel_id: channelId };
+    savedUser.set(updatedUser);
+    onUserUpdate?.(updatedUser);
+    onDone?.();
+  }
 
   useEffect(() => {
-    if (offline) return;
+    if (offline || !isAdmin || status.mode === "bot") return;
     api.dialogs()
       .then((d) => setDialogs(d.dialogs))
       .catch((e) => setDlgErr(e.message));
-  }, [offline]);
+  }, [offline, isAdmin, status.mode]);
 
   async function connect(ref, titleHint) {
     setBusy(true); setErr("");
     try {
       const res = await api.connect(ref);
-      const channelId = res?.id || ref;
-
-      // Update local storage and notify parent component so the UI knows they have a channel
-      const u = savedUser.get() || user;
-      const updatedUser = { ...u, channel_id: channelId };
-      savedUser.set(updatedUser);
-      onUserUpdate?.(updatedUser);
-      onDone?.();
+      connected(res?.id || ref);
     }
     catch (e) { setErr(e.message); }
     finally { setBusy(false); }
@@ -62,7 +64,7 @@ export default function Connect({ status, user, canSkip, onDone, onLogout, onUse
         <p className="dim">
           {canSkip
             ? <>Currently linked to <b>{status.channel}</b>. Switching doesn’t move files already stored there.</>
-            : "Point TeleMoon at a private Telegram channel — that’s where your files will live."}
+            : "Your files live in a private Telegram channel that belongs to you."}
         </p>
 
         {offline ? (
@@ -74,16 +76,22 @@ export default function Connect({ status, user, canSkip, onDone, onLogout, onUse
               or user session) and restart, then come back here.
             </p>
           </div>
-        ) : (
+        ) : status.mode === "bot" ? (
+          <ConnectTelegram onConnected={(c) => connected(c.id)} />
+        ) : !isAdmin ? (
+          <div className="notice-box"><p className="dim">Ask the person who runs this server to link your storage.</p></div>
+        ) : null}
+        {!offline && isAdmin && status.mode === "bot" && <p className="dim">Admin: or paste a channel the bot is already in.</p>}
+        {!offline && isAdmin && (
           <form className="linkbox" onSubmit={(e) => { e.preventDefault(); connect(link); }}>
             <LinkIcon />
             <input
               value={link}
               onChange={(e) => setLink(e.target.value)}
               placeholder="https://t.me/+…  ·  https://t.me/c/…  ·  @channel  ·  -100…"
-              spellCheck={false} autoFocus
+              spellCheck={false}
             />
-            <button className="btn btn-moon" disabled={busy || !link.trim()}>
+            <button className={`btn ${status.mode === "bot" ? "" : "btn-moon"}`} disabled={busy || !link.trim()}>
               {busy ? "Linking…" : "Connect"}
             </button>
           </form>
@@ -91,20 +99,13 @@ export default function Connect({ status, user, canSkip, onDone, onLogout, onUse
         {err && <p className="auth-err" role="alert">{err}</p>}
       </div>
 
-      {!offline && (
+      {!offline && isAdmin && status.mode !== "bot" && (
         <section className="dialogs">
           <h2>Your channels &amp; groups</h2>
           {dialogs === null && !dlgErr && <p className="dim">Looking through your sky…</p>}
           {dlgErr && (
             <div className="notice-box">
               <p className="dim">{dlgErr}</p>
-              {status.mode === "bot" && (
-                <p className="dim">
-                  Bot mode can still connect: add the bot to your channel as admin, then paste the
-                  channel’s <span className="mono">@name</span> — or post any message in the channel and
-                  copy the <span className="mono">[setup] channel id</span> from the server logs.
-                </p>
-              )}
             </div>
           )}
           {dialogs && dialogs.length === 0 && <p className="dim">No channels or groups on this account yet.</p>}

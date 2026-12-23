@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, uploadFile, token } from "./api.js";
+import { uploadLabel } from "./upload.js";
+import VideoSegments from "./VideoSegments.jsx";
 import { useTheme } from "./theme.js";
 import FolderShareModal from "./FolderShareModal.jsx";
+import ApiKeysModal from "./ApiKeysModal.jsx";
+import HostCheckModal from "./HostCheckModal.jsx";
 import {
   Crescent, MoonProgress, iconFor, UploadIcon, PlusIcon, SearchIcon,
   DownloadIcon, TrashIcon, EditIcon, XIcon, LogoutIcon, ChevR, ShareIcon,
-  SyncIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon,
+  SyncIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon, KeyIcon, ServerIcon,
 } from "./icons.jsx";
 
 const fmtBytes = (n) => {
@@ -211,6 +215,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
   };
   const [uploads, setUploads] = useState([]); // {key,name,pct,part,parts,status,handle}
   const [preview, setPreview] = useState(null);
+  const [segment, setSegment] = useState(null); // playable part shown instead of the whole video
   const [downloadingId, setDownloadingId] = useState(null);
   const [status, setStatus] = useState(null);
   const [dragOver, setDragOver] = useState(false);
@@ -261,7 +266,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
       setQ("");
       const { breadcrumb } = await api.children(node.id);
       setStack(breadcrumb);
-    } else setPreview(node);
+    } else { setSegment(null); setPreview(node); }
   }
 
   const folderCache = useRef({});
@@ -297,7 +302,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
       const file = item.file || item;
       const key = `${Date.now()}_${file.name}_${Math.random()}`;
       const handle = {};
-      setUploads((u) => [...u, { key, name: file.name, pct: 0, part: 0, parts: 1, status: "queued", handle }]);
+      setUploads((u) => [...u, { key, name: file.name, pct: 0, status: "queued", handle }]);
       queue.current = queue.current.then(async () => {
         if (handle.cancelled) return;
         setUploads((u) => u.map((x) => (x.key === key ? { ...x, status: "up" } : x)));
@@ -323,9 +328,9 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
             }
             targetFolderId = currentId;
           }
-          await uploadFile(file, targetFolderId, ({ loaded, total, part, parts }) => {
+          await uploadFile(file, targetFolderId, (p) => {
             setUploads((u) => u.map((x) => x.key === key
-              ? { ...x, pct: total ? (100 * loaded) / total : 100, part, parts } : x));
+              ? { ...x, ...p, pct: p.total ? (100 * p.loaded) / p.total : 100 } : x));
           }, handle);
           setUploads((u) => u.map((x) => (x.key === key ? { ...x, pct: 100, status: "done" } : x)));
           refresh();
@@ -477,6 +482,9 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
           {q && <button className="ghost" onClick={() => setQ("")} aria-label="Clear search"><XIcon /></button>}
         </div>
         <div className="top-actions">
+          <button className="btn" onClick={() => setModal({ type: "api-keys" })} title="Manage API keys for external uploads">
+            <KeyIcon /> API Keys
+          </button>
           <button className="btn" onClick={() => share(cwd)} title="Create or manage drop upload link to receive files">
             <SendIcon /> Upload Link
           </button>
@@ -658,6 +666,11 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
             keep-alive
           </span>
         )}
+        {user?.is_admin && (
+          <button className="ghost" style={{ marginLeft: 8 }} onClick={() => setModal({ type: "host-check" })} title="Check host ffmpeg, RAM, and disk status">
+            <ServerIcon /> Host check
+          </button>
+        )}
         <button className="ghost storage-link" onClick={onStorage}>Storage…</button>
       </footer>
 
@@ -670,10 +683,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
               <div className="upmeta">
                 <span className="upname" title={u.name}>{u.name}</span>
                 <span className="mono dim">
-                  {u.status === "error" ? `failed — ${u.err}`
-                    : u.status === "done" ? "stored ✓"
-                    : u.parts > 1 ? `part ${u.part}/${u.parts} · ${Math.round(u.pct)}%`
-                    : `${Math.round(u.pct)}%`}
+                  {uploadLabel(u)}
                 </span>
               </div>
               {u.status !== "done" && (
@@ -684,7 +694,11 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
         </aside>
       )}
 
-      {modal && modal.type === "folder-share" ? (
+      {modal && modal.type === "api-keys" ? (
+        <ApiKeysModal onClose={() => setModal(null)} />
+      ) : modal && modal.type === "host-check" ? (
+        <HostCheckModal onClose={() => setModal(null)} />
+      ) : modal && modal.type === "folder-share" ? (
         <FolderShareModal folder={modal.node} onOpenDrop={onOpenDrop} onClose={() => setModal(null)} />
       ) : modal && modal.type === "share" ? (
         <ShareModal modal={modal} onClose={() => setModal(null)} />
@@ -742,8 +756,8 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
               {preview.mime?.startsWith("image/") && (
                 <img src={api.fileUrl(preview.id)} alt={preview.name} />
               )}
-              {preview.mime?.startsWith("video/") && (
-                <video src={api.fileUrl(preview.id)} controls autoPlay />
+              {(segment || preview.mime?.startsWith("video/")) && (
+                <video src={api.fileUrl(segment || preview.id)} controls autoPlay />
               )}
               {preview.mime?.startsWith("audio/") && (
                 <audio src={api.fileUrl(preview.id)} controls autoPlay />
@@ -751,12 +765,13 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
               {preview.mime === "application/pdf" && (
                 <iframe src={api.fileUrl(preview.id)} title={preview.name} />
               )}
-              {!previewable(preview) && (
+              {!segment && !previewable(preview) && (
                 <p className="dim center">
                   No inline preview for this type · {fmtBytes(preview.size)}
                 </p>
               )}
             </div>
+            <VideoSegments key={preview.id} fileId={preview.id} playing={segment} onPlay={setSegment} />
           </div>
         </div>
       )}

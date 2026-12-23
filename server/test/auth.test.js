@@ -1,7 +1,9 @@
+import "./_setup.js";
 import assert from "node:assert";
 import http from "node:http";
 import express from "express";
 import { api } from "../src/routes.js";
+import { cfg } from "../src/config.js";
 import { connectDB, User } from "../src/db.js";
 
 console.log("Running server auth, session, and channel linking tests...");
@@ -64,6 +66,7 @@ try {
 
   const userToken = signupRes.data.token;
   const userId = signupRes.data.user.id;
+  await User.updateOne({ id: userId }, { $set: { is_admin: true } });
 
   // 4. Test duplicate signup prevention (must be distinct from login!)
   const dupSignup = await req("POST", "/auth/signup", {
@@ -72,18 +75,19 @@ try {
   });
   assert.equal(dupSignup.status, 409, "Duplicate handle rejected with 409 Conflict");
 
-  // 5. Test /api/auth/login validation
+  // 5. Test /api/auth/login validation (L4: uniform error status & message)
   const noAccount = await req("POST", "/auth/login", {
     handle: "non_existent_" + Date.now(),
     password: testPassword,
   });
-  assert.equal(noAccount.status, 404, "Login for non-existent handle returns 404");
+  assert.equal(noAccount.status, 401, "Login for non-existent handle returns 401");
 
   const wrongPass = await req("POST", "/auth/login", {
     handle: testHandle,
     password: "wrongPassword!",
   });
   assert.equal(wrongPass.status, 401, "Login with wrong password returns 401");
+  assert.equal(noAccount.data.error, wrongPass.data.error, "L4: uniform error message");
 
   // 6. Test successful /api/auth/login
   const loginRes = await req("POST", "/auth/login", {
@@ -136,6 +140,37 @@ try {
   const invalidConn = await req("POST", "/tg/connect", { link: "https://t.me/c/not_a_number/test" }, userToken);
   assert.ok(invalidConn.status === 400 || invalidConn.status === 503, "Invalid link returns 400 or 503 offline, never 500");
   assert.notEqual(invalidConn.status, 500, "Invalid connect never returns 500 Internal Server Error");
+
+  // 9b. /api/auth/enter, the single door the app uses: signs in, or claims an unknown handle
+  const enter = (handle, password, extra = {}) => req("POST", "/auth/enter", { handle, password, ...extra });
+  const known = await enter(` @${testHandle.toUpperCase()} `, testPassword);
+  assert.equal(known.status, 200);
+  assert.equal(known.data.user.id, userId);
+  assert.equal(known.data.user.channel_id, testChannelId);
+  assert.equal(known.data.created, undefined);
+  assert.equal((await req("GET", "/auth/me", null, known.data.token)).status, 200);
+  assert.equal((await enter(testHandle, "wrongPassword!")).status, 401);
+  assert.equal((await enter("a", testPassword)).status, 400);
+  assert.equal((await enter(testHandle, "123")).status, 400);
+  assert.equal((await enter({ $ne: null }, testPassword)).status, 400, "query objects are not handles");
+  const claimed = await enter(`${testHandle}_2`, testPassword);
+  assert.equal(claimed.status, 201);
+  assert.equal(claimed.data.created, true);
+  assert.equal(claimed.data.user.channel_id, null);
+
+  cfg.inviteCode = "moon-invite";
+  assert.equal((await enter(`${testHandle}_3`, testPassword)).status, 403, "new handles need the invite code");
+  assert.equal((await enter(testHandle, testPassword)).status, 200, "existing accounts do not");
+  assert.equal((await enter(`${testHandle}_3`, testPassword, { inviteCode: "moon-invite" })).status, 201);
+  cfg.inviteCode = "";
+
+  // 9c. Changed password / signed out everywhere: old sessions stop working
+  const changed = await req("POST", "/auth/change-password", { currentPassword: testPassword, newPassword: "another-pass-1" }, claimed.data.token);
+  assert.equal(changed.status, 200);
+  assert.equal((await req("GET", "/auth/me", null, claimed.data.token)).status, 401);
+  assert.equal((await req("GET", "/auth/me", null, changed.data.token)).status, 200);
+  assert.equal((await req("POST", "/auth/logout-all", {}, changed.data.token)).status, 200);
+  assert.equal((await req("GET", "/auth/me", null, changed.data.token)).status, 401);
 
   // 10. Test /api/auth/logout
   const logoutRes = await req("POST", "/auth/logout");

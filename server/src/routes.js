@@ -1,9 +1,5 @@
 import { Router } from "express";
-import fs from "node:fs";
-import fsp from "node:fs/promises";
-import path from "node:path";
 import crypto from "node:crypto";
-import { pipeline } from "node:stream/promises";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
@@ -13,43 +9,97 @@ import bigInt from "big-integer";
 import jwt from "jsonwebtoken";
 import { cfg } from "./config.js";
 import {
-  db, now, uid, escapeRegex, getNode, breadcrumb, children, subtreeIds,
+  db, now, uid, escapeRegex, getNode, requireOwnedNode, breadcrumb, children, subtreeIds,
   isAncestor, uniqueName, createFileNode, createFolderNode,
   trashNode, restoreNode, updateNode, getDelta, getSnapshot,
   getFileVersions, getTrash, findVerifiedBlob, registerDevice,
   updateDeviceCursor, getDevices, revokeDevice, createSSETicket,
   verifyAndConsumeSSETicket, createShare, getShare,
+  getUserChannelId, setUserChannelAndBackfill, getChunksForNodeOrBlob,
   createDropLink, getDropLinkById, getDropLinkByCode, getDropLinksByFolder, getDropLinksByOwner,
   updateDropLink, deleteDropLink, incrementDropLinkUploadCount,
-  User, Node, Chunk, Upload, UploadPart, Blob, FileVersion,
-  SyncJournal, Device, SseTicket, Share, DropLink, TgEntity, Setting,
+  User, Node, Chunk, Upload, Blob, FileVersion,
+  SyncJournal, Device, SseTicket, Share, DropLink, TgEntity, Setting, VideoJob,
 } from "./db.js";
-import { sign, auth } from "./auth.js";
+import {
+  sign, signMediaToken, auth, authMedia, isAdminUser, requireAdmin, verifySessionToken, rateLimitByIp,
+} from "./auth.js";
+import { inferMime, isVideoFile } from "./api-db.js";
+import { completeUpload, createUpload, discardUpload, receivePart, uploadStatus } from "./uploads.js";
+import { maybeCreateVideoJob, resetVideoJob, sanitizeVideoError } from "./video-jobs.js";
+import { v1 } from "./v1.js";
 import { addSSEClient, emitSyncChange } from "./sync.js";
 import {
-  tg, sendDocument, deleteMessages, streamRange, connectByLink, listDialogs, resolvePeer, normalizeChannelRef,
+  tg, streamRange, connectByLink, listDialogs, resolvePeer, normalizeChannelRef,
 } from "./telegram.js";
+import { linkStatus, startLink } from "./telegram-link.js";
 import {
   getKeepAliveStatus, triggerPing, updateKeepAliveConfig,
 } from "./keepalive.js";
 
-export const api = Router();
+const rawApi = Router();
+rawApi.use(v1);
+const wrapAsync = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+export const api = new Proxy(rawApi, {
+  get(target, prop) {
+    if (["get", "post", "put", "patch", "delete"].includes(String(prop))) {
+      return (routePath, ...handlers) =>
+        target[prop](
+          routePath,
+          ...handlers.map((h) => (typeof h === "function" && h.length < 4 ? wrapAsync(h) : h))
+        );
+    }
+    return Reflect.get(target, prop);
+  },
+});
 const bad = (res, code, error) => res.status(code).json({ error });
+
+/** Whether new people can join: "open", "invite" (a code is needed) or "closed". */
+function signupMode() {
+  if (cfg.inviteCode) return "invite";
+  return process.env.NODE_ENV === "production" && !cfg.allowSignup ? "closed" : "open";
+}
+
+function checkInviteAccess(req, res) {
+  if (cfg.inviteCode) {
+    const given = typeof req.body?.inviteCode === "string" ? req.body.inviteCode.trim() : "";
+    const a = Buffer.from(given);
+    const b = Buffer.from(cfg.inviteCode);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      bad(res, 403, "Invalid or missing invite code");
+      return false;
+    }
+    return true;
+  }
+  if (signupMode() === "closed") {
+    bad(res, 403, "Sign-up is disabled");
+    return false;
+  }
+  return true;
+}
+
+function peerRefFromChannelId(channelId) {
+  const parsed = normalizeChannelRef(channelId);
+  const cid =
+    parsed.type === "id" || parsed.type === "username"
+      ? parsed.ref
+      : String(channelId).trim();
+  return /^-?\d+$/.test(cid) ? bigInt(cid) : cid;
+}
+
+async function resolvePeerForChannelId(channelId) {
+  return resolvePeer(peerRefFromChannelId(channelId));
+}
 
 async function getUserPeer(userId) {
   if (!userId) {
-    if (tg.channel) return tg.channel;
     throw new Error("No Telegram channel connected");
   }
-  const u = await User.findOne({ id: userId }, { channel_id: 1 }).lean();
-  if (!u || !u.channel_id) {
-    if (tg.channel) return tg.channel;
-    throw new Error("No Telegram channel connected");
+  const channelId = await getUserChannelId(userId);
+  if (!channelId) {
+    throw new Error("No Telegram channel linked for this user");
   }
-  const parsed = normalizeChannelRef(u.channel_id);
-  const cid = (parsed.type === "id" || parsed.type === "username") ? parsed.ref : String(u.channel_id).trim();
-  if (/^-?\d+$/.test(cid)) return bigInt(cid);
-  return cid;
+  return peerRefFromChannelId(channelId);
 }
 
 /* ---------------------------------------------------------------- status */
@@ -63,11 +113,11 @@ api.get("/ping", (_req, res) => {
   });
 });
 
-api.get("/keep-alive", (_req, res) => {
+api.get("/keep-alive", requireAdmin, (_req, res) => {
   res.json({ keepAlive: getKeepAliveStatus() });
 });
 
-api.post("/keep-alive", auth, async (req, res) => {
+api.post("/keep-alive", requireAdmin, async (req, res) => {
   const { action, url, enabled, intervalMin } = req.body || {};
   if (action === "ping") {
     const result = await triggerPing();
@@ -86,6 +136,7 @@ api.get("/status", async (_req, res) => {
     channel: tg.channel?.title || null,
     error: tg.error,
     chunkBytes: cfg.chunkBytes,
+    premium: cfg.premium,
     users: userCount,
     keepAlive: getKeepAliveStatus(),
   });
@@ -96,6 +147,7 @@ api.get("/public-status", async (_req, res) => {
   res.json({
     users: userCount,
     botUsername: tg.botUsername || cfg.botUsername || "Telemoon2bot",
+    signup: signupMode(),
     telegram: tg.ready ? "connected" : "offline",
     clientConnected: Boolean(tg.client),
     mode: tg.mode,
@@ -105,20 +157,26 @@ api.get("/public-status", async (_req, res) => {
 
 /* ------------------------------------------------------------------ auth */
 
-api.post("/auth/login", async (req, res) => {
+const authLoginLimiter = rateLimitByIp({ name: "auth-login", max: 40, windowMs: 60_000 });
+const authSignupLimiter = rateLimitByIp({ name: "auth-signup", max: 25, windowMs: 60_000 });
+
+const DUMMY_PASS_HASH = "$2a$10$7EqJtq98hPqEX7fNZaFWoOHiH4M2xG7e1wH1pS7yX4rI1N9jY1v1W";
+
+api.post("/auth/login", authLoginLimiter, async (req, res) => {
   const { password } = req.body || {};
-  const handle = String(req.body?.handle || "").trim().replace(/^@/, "").toLowerCase();
+  const handle =
+    typeof req.body?.handle === "string"
+      ? req.body.handle.trim().replace(/^@/, "").toLowerCase()
+      : "";
   if (!handle) return bad(res, 400, "Handle is required");
-  if (!password) return bad(res, 400, "Password is required");
+  if (typeof password !== "string" || !password) return bad(res, 400, "Password is required");
 
   const user = await User.findOne({ handle }).lean();
-  if (!user) {
-    return bad(res, 404, `No account found for @${handle}. Please sign up.`);
-  }
-
-  const valid = await bcrypt.compare(password, user.pass_hash);
-  if (!valid) {
-    return bad(res, 401, `Incorrect password for @${handle}`);
+  const valid = user
+    ? await bcrypt.compare(password, user.pass_hash)
+    : await bcrypt.compare(password, DUMMY_PASS_HASH).then(() => false);
+  if (!user || !valid) {
+    return bad(res, 401, "Invalid handle or password");
   }
 
   return res.json({
@@ -128,31 +186,38 @@ api.post("/auth/login", async (req, res) => {
       handle: user.handle,
       channel_id: user.channel_id || null,
       telegram_id: user.telegram_id || null,
+      is_admin: isAdminUser(user),
       created_at: user.created_at,
     },
   });
 });
 
-api.post("/auth/signup", async (req, res) => {
+api.post("/auth/signup", authSignupLimiter, async (req, res) => {
   const { password, telegramId } = req.body || {};
-  const handle = String(req.body?.handle || "").trim().replace(/^@/, "").toLowerCase();
+  const handle =
+    typeof req.body?.handle === "string"
+      ? req.body.handle.trim().replace(/^@/, "").toLowerCase()
+      : "";
   if (!/^[a-z0-9_]{3,32}$/.test(handle)) {
     return bad(res, 400, "Handle must be 3–32 letters, numbers, or underscores");
   }
-  if (!password || password.length < 6) {
+  if (typeof password !== "string" || password.length < 6) {
     return bad(res, 400, "Password must be at least 6 characters");
   }
+  if (!checkInviteAccess(req, res)) return;
 
   const existing = await User.findOne({ handle }, { id: 1 }).lean();
   if (existing) {
     return bad(res, 409, `Handle @${handle} is already taken. Please choose another or log in.`);
   }
 
-  const tgId = telegramId ? String(telegramId).trim().replace(/^@/, "") : null;
+  const tgId = typeof telegramId === "string" && telegramId.trim() ? telegramId.trim().replace(/^@/, "") : null;
+  const isFirstUser = (await User.countDocuments()) === 0;
   const u = {
     id: uid(),
     handle,
     pass_hash: await bcrypt.hash(password, 10),
+    is_admin: isFirstUser,
     created_at: now(),
     telegram_id: tgId || null,
   };
@@ -165,18 +230,22 @@ api.post("/auth/signup", async (req, res) => {
       handle: u.handle,
       channel_id: null,
       telegram_id: u.telegram_id,
+      is_admin: isAdminUser(u),
       created_at: u.created_at,
     },
     created: true,
   });
 });
 
-api.post("/auth/enter", async (req, res) => {
+api.post("/auth/enter", authSignupLimiter, async (req, res) => {
   const { password } = req.body || {};
-  const handle = String(req.body?.handle || "").trim().replace(/^@/, "").toLowerCase();
+  const handle =
+    typeof req.body?.handle === "string"
+      ? req.body.handle.trim().replace(/^@/, "").toLowerCase()
+      : "";
   if (!/^[a-z0-9_]{3,32}$/.test(handle))
     return bad(res, 400, "handle: 3–32 letters, digits or _");
-  if (!password || password.length < 6)
+  if (typeof password !== "string" || password.length < 6)
     return bad(res, 400, "password: at least 6 characters");
 
   const user = await User.findOne({ handle }).lean();
@@ -190,17 +259,21 @@ api.post("/auth/enter", async (req, res) => {
         handle,
         channel_id: user.channel_id || null,
         telegram_id: user.telegram_id || null,
+        is_admin: isAdminUser(user),
         created_at: user.created_at,
       },
     });
   }
 
+  if (!checkInviteAccess(req, res)) return;
+  const isFirstUser = (await User.countDocuments()) === 0;
   const u = {
     id: uid(),
     handle,
     pass_hash: await bcrypt.hash(password, 10),
+    is_admin: isFirstUser,
     created_at: now(),
-    telegram_id: req.body?.telegramId || null,
+    telegram_id: typeof req.body?.telegramId === "string" ? req.body.telegramId : null,
   };
   await new User(u).save();
   res.status(201).json({
@@ -210,6 +283,7 @@ api.post("/auth/enter", async (req, res) => {
       handle,
       channel_id: null,
       telegram_id: u.telegram_id,
+      is_admin: isAdminUser(u),
       created_at: u.created_at,
     },
     created: true,
@@ -217,18 +291,65 @@ api.post("/auth/enter", async (req, res) => {
 });
 
 api.get("/auth/me", auth, async (req, res) => {
-  const user = await User.findOne({ id: req.user.id }, { id: 1, handle: 1, channel_id: 1, telegram_id: 1, created_at: 1 }).lean();
+  const user = await User.findOne({ id: req.user.id }, { id: 1, handle: 1, channel_id: 1, telegram_id: 1, is_admin: 1, created_at: 1 }).lean();
   if (!user) return bad(res, 404, "User not found");
-  res.json({ user });
+  res.json({ user: { ...user, is_admin: isAdminUser(user) } });
 });
 
 api.post("/auth/logout", (_req, res) => {
   res.json({ ok: true, message: "Logged out successfully" });
 });
 
-/* ------------------------------------------------------- storage linking */
+api.post("/auth/logout-all", auth, async (req, res) => {
+  await User.updateOne({ id: req.user.id }, { $inc: { token_version: 1 } });
+  res.json({ ok: true, message: "All sessions revoked" });
+});
 
-api.get("/tg/dialogs", auth, async (_req, res) => {
+api.post("/auth/change-password", auth, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== "string" || typeof newPassword !== "string" || newPassword.length < 6) {
+    return bad(res, 400, "currentPassword and newPassword (at least 6 chars) are required");
+  }
+  const user = await User.findOne({ id: req.user.id }).lean();
+  if (!user || !(await bcrypt.compare(currentPassword, user.pass_hash))) {
+    return bad(res, 401, "Current password is incorrect");
+  }
+  const passHash = await bcrypt.hash(newPassword, 10);
+  const updated = await User.findOneAndUpdate(
+    { id: req.user.id },
+    { $set: { pass_hash: passHash }, $inc: { token_version: 1 } },
+    { new: true }
+  ).lean();
+  res.json({ ok: true, token: sign(updated) });
+});
+
+api.get("/auth/media-token", auth, async (req, res) => {
+  const user = await User.findOne(
+    { id: req.user.id },
+    { id: 1, handle: 1, token_version: 1 }
+  ).lean();
+  if (!user) return bad(res, 401, "unauthorized");
+  res.json({ mediaToken: signMediaToken(user), expiresInSec: 900 });
+});
+
+async function writeWithDrainOrClose(stream, buf, isClosed) {
+  if (isClosed() || stream.destroyed || stream.writableEnded) return false;
+  if (stream.write(buf)) return !isClosed();
+  const ac = new AbortController();
+  try {
+    await Promise.race([
+      once(stream, "drain", { signal: ac.signal }),
+      once(stream, "close", { signal: ac.signal }),
+    ]);
+  } catch (_) {
+    // Ignore abort/close rejections when checking stream closure below
+  } finally {
+    ac.abort();
+  }
+  return !isClosed() && !stream.destroyed && !stream.writableEnded;
+}
+
+api.get("/tg/dialogs", requireAdmin, async (_req, res) => {
   try {
     res.json({ dialogs: await listDialogs(), mode: tg.mode });
   } catch (e) {
@@ -237,17 +358,17 @@ api.get("/tg/dialogs", auth, async (_req, res) => {
   }
 });
 
-api.post("/user/channel", auth, async (req, res) => {
+api.post("/user/channel", requireAdmin, async (req, res) => {
   try {
     let { channel_id } = req.body || {};
     if (!channel_id) return bad(res, 400, "channel_id required");
     channel_id = String(channel_id).trim();
 
-    // When Telegram client is live, validate & activate the target group/channel consistently
+    // Validate & resolve without overwriting the server-wide default channel.
     if (tg.client) {
-      const channel = await connectByLink(channel_id);
+      const channel = await connectByLink(channel_id, { updateDefault: false });
       if (channel?.id) {
-        await User.updateOne({ id: req.user.id }, { $set: { channel_id: channel.id } });
+        await setUserChannelAndBackfill(req.user.id, channel.id);
         return res.json({ ok: true, channel_id: channel.id, title: channel.title });
       }
     }
@@ -260,7 +381,7 @@ api.post("/user/channel", auth, async (req, res) => {
       return bad(res, 503, tg.error || "Telegram offline");
     }
 
-    await User.updateOne({ id: req.user.id }, { $set: { channel_id } });
+    await setUserChannelAndBackfill(req.user.id, channel_id);
     res.json({ ok: true, channel_id });
   } catch (e) {
     const code = e.status || (/offline/i.test(e.message) ? 503 : 400);
@@ -268,13 +389,26 @@ api.post("/user/channel", auth, async (req, res) => {
   }
 });
 
-api.post("/tg/connect", auth, async (req, res) => {
+// Connecting through the bot is open to everyone: Telegram proves the channel is theirs.
+const tgLinkLimiter = rateLimitByIp({ name: "tg-link", max: 20, windowMs: 60_000 });
+api.post("/tg/link", tgLinkLimiter, auth, async (req, res) => {
+  try {
+    res.status(201).json(await startLink(req.user.id));
+  } catch (e) {
+    bad(res, e.status || 500, e.status ? e.message : "Could not start connecting");
+  }
+});
+api.get("/tg/link", auth, async (req, res) => {
+  res.set("Cache-Control", "no-store").json(await linkStatus(req.user.id));
+});
+
+api.post("/tg/connect", requireAdmin, async (req, res) => {
   try {
     const rawLink = String(req.body?.link || "").trim();
     if (!rawLink) return bad(res, 400, "link required");
-    const channel = await connectByLink(rawLink);
+    const channel = await connectByLink(rawLink, { updateDefault: true });
     if (channel?.id) {
-      await User.updateOne({ id: req.user.id }, { $set: { channel_id: channel.id } });
+      await setUserChannelAndBackfill(req.user.id, channel.id);
     }
     res.json(channel);
   } catch (e) {
@@ -324,8 +458,8 @@ api.get("/sync/events", async (req, res) => {
     const raw = req.headers.authorization?.replace(/^Bearer\s+/i, "") || req.query.t;
     if (raw) {
       try {
-        const decoded = jwt.verify(raw, cfg.jwtSecret);
-        userId = decoded.id;
+        const decoded = verifySessionToken(raw);
+        if (decoded) userId = decoded.id;
       } catch (_) {}
     }
   }
@@ -371,17 +505,16 @@ api.delete("/devices/:id", auth, async (req, res) => {
 /* ---------------------------------------------------- virtual filesystem */
 
 api.get("/nodes/:id/children", auth, async (req, res) => {
-  const folder = await getNode(req.params.id);
-  if (!folder || folder.type !== "folder" || folder.deleted_at)
-    return bad(res, 404, "folder not found");
+  const folder = await requireOwnedNode(req.params.id, req.user.id, {
+    type: "folder",
+    allowRoot: true,
+  });
   res.json({ folder, breadcrumb: await breadcrumb(folder.id), children: await children(folder.id, req.user.id) });
 });
 
 api.post("/folders", auth, async (req, res) => {
   const { parentId, name } = req.body || {};
-  const parent = await getNode(parentId);
-  if (!parent || parent.type !== "folder" || parent.deleted_at)
-    return bad(res, 404, "parent not found");
+  await requireOwnedNode(parentId, req.user.id, { type: "folder", allowRoot: true });
   const clean = String(name || "").trim().replace(/[/\\]/g, "-");
   if (!clean) return bad(res, 400, "name required");
 
@@ -457,7 +590,7 @@ api.get("/trash", auth, async (req, res) => {
 
 // Version history
 api.get("/nodes/:id/versions", auth, async (req, res) => {
-  res.json({ versions: await getFileVersions(req.params.id) });
+  res.json({ versions: await getFileVersions(req.params.id, req.user.id) });
 });
 
 api.get("/search", auth, async (req, res) => {
@@ -467,7 +600,7 @@ api.get("/search", auth, async (req, res) => {
     name: { $regex: escapeRegex(term), $options: "i" },
     id: { $ne: "root" },
     deleted_at: null,
-    $or: [{ owner_id: req.user.id }, { owner_id: null }],
+    owner_id: req.user.id,
   })
     .select("id parent_id name type size mime hash version updated_at")
     .sort({ type: -1, name: 1 })
@@ -477,9 +610,9 @@ api.get("/search", auth, async (req, res) => {
 });
 
 api.post("/nodes/:id/share", auth, async (req, res) => {
-  const node = await getNode(req.params.id);
-  if (!node || node.type !== "file" || node.deleted_at) return bad(res, 404, "file not found");
-  const shareId = await createShare(node.id);
+  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file" });
+  const expiresInSec = req.body?.expiresInSec ?? null;
+  const shareId = await createShare(node.id, { expiresInSec });
   res.json({ shareId });
 });
 
@@ -495,7 +628,7 @@ function signDropTicket(dropLink) {
       folderId: dropLink.folder_id,
     },
     cfg.jwtSecret,
-    { expiresIn: "4h" }
+    { audience: "telemoon:drop", issuer: "telemoon", expiresIn: "4h" }
   );
 }
 
@@ -509,7 +642,10 @@ async function verifyDropTicket(req, res, next) {
   if (!raw) return res.status(401).json({ error: "Missing upload ticket" });
 
   try {
-    const decoded = jwt.verify(raw, cfg.jwtSecret);
+    const decoded = jwt.verify(raw, cfg.jwtSecret, {
+      audience: "telemoon:drop",
+      issuer: "telemoon",
+    });
     if (decoded.type !== "drop") {
       return res.status(401).json({ error: "Invalid ticket type" });
     }
@@ -542,10 +678,10 @@ api.get("/drop-links", auth, async (req, res) => {
 
 // List drop links for a folder
 api.get("/folders/:id/drop-links", auth, async (req, res) => {
-  const folder = await getNode(req.params.id);
-  if (!folder || folder.type !== "folder" || folder.deleted_at) {
-    return bad(res, 404, "Folder not found");
-  }
+  const folder = await requireOwnedNode(req.params.id, req.user.id, {
+    type: "folder",
+    allowRoot: true,
+  });
   const links = await getDropLinksByFolder(folder.id, req.user.id);
   res.json({ dropLinks: links });
 });
@@ -593,8 +729,11 @@ api.delete("/drop-links/:id", auth, async (req, res) => {
   }
 });
 
+const dropInfoLimiter = rateLimitByIp({ name: "drop-info", max: 60, windowMs: 60_000 });
+const dropVerifyLimiter = rateLimitByIp({ name: "drop-verify", max: 15, windowMs: 60_000 });
+
 // Public info for a drop link / 4-digit code
-api.get("/drop/:code", async (req, res) => {
+api.get("/drop/:code", dropInfoLimiter, async (req, res) => {
   const link = await getDropLinkByCode(req.params.code);
   if (!link || !link.is_active) {
     return bad(res, 404, "Upload link not found or inactive");
@@ -626,7 +765,7 @@ api.get("/drop/:code", async (req, res) => {
 });
 
 // Verify password/PIN for a drop link
-api.post("/drop/:code/verify", async (req, res) => {
+api.post("/drop/:code/verify", dropVerifyLimiter, async (req, res) => {
   const link = await getDropLinkByCode(req.params.code);
   if (!link || !link.is_active) {
     return bad(res, 404, "Upload link not found or inactive");
@@ -655,8 +794,14 @@ api.post("/drop/:code/uploads", verifyDropTicket, async (req, res) => {
   if (!name || !(Number.isFinite(size) && size >= 0)) {
     return bad(res, 400, "name and size required");
   }
+  if (size > cfg.dropMaxBytes) {
+    return bad(res, 413, `File exceeds maximum allowed drop upload size (${cfg.dropMaxBytes} bytes)`);
+  }
 
   const dropLink = req.dropLink;
+  if ((dropLink.upload_count || 0) >= cfg.dropMaxFilesPerLink) {
+    return bad(res, 429, "This upload link has reached its maximum file upload limit");
+  }
 
   // Deduplication check
   if (hash && size > 0) {
@@ -683,141 +828,65 @@ api.post("/drop/:code/uploads", verifyDropTicket, async (req, res) => {
     }
   }
 
-  const id = uid();
-  await new Upload({
-    id,
-    name: String(name),
-    parent_id: dropLink.folder_id,
-    size,
-    mime: mime || null,
-    chunk_size: cfg.chunkBytes,
-    user_id: dropLink.owner_id,
-    hash: hash || null,
-    client_modified_at: clientModifiedAt ? Number(clientModifiedAt) : null,
-    created_at: now(),
-  }).save();
-
-  res.json({ id, chunkSize: cfg.chunkBytes, dedup: false });
+  res.json(
+    await createUpload({
+      name: String(name),
+      parent_id: dropLink.folder_id,
+      size,
+      mime: mime || null,
+      user_id: dropLink.owner_id,
+      hash: hash || null,
+      client_modified_at: clientModifiedAt ? Number(clientModifiedAt) : null,
+      drop_link_id: dropLink.id,
+      drop_code: dropLink.code,
+    })
+  );
 });
 
-// Public drop upload part streaming
-api.put("/drop/:code/uploads/:id/parts/:idx", verifyDropTicket, async (req, res) => {
+async function loadDropUpload(req, res) {
   const up = await Upload.findOne({ id: req.params.id }).lean();
   if (!up || up.user_id !== req.dropLink.owner_id || up.parent_id !== req.dropLink.folder_id) {
-    return bad(res, 404, "upload not found");
+    bad(res, 404, "upload not found");
+    return null;
   }
-  if (!tg.client) return bad(res, 503, tg.error || "Telegram storage offline");
+  return up;
+}
 
-  let peer;
-  try {
-    peer = await getUserPeer(up.user_id);
-  } catch (peerErr) {
+// Long uploads outlive the 4-hour ticket, so each part and status reply carries a fresh one.
+api.put("/drop/:code/uploads/:id/parts/:idx", verifyDropTicket, async (req, res) => {
+  const up = await loadDropUpload(req, res);
+  if (!up) return;
+  if (!tg.client) return bad(res, 503, tg.error || "Telegram storage offline");
+  if (!(await getUserChannelId(up.user_id))) {
     return bad(res, 400, "Upload link owner has not linked a Telegram storage channel yet");
   }
-
-  const idx = Number(req.params.idx);
-  const totalParts = Math.max(1, Math.ceil(up.size / up.chunk_size));
-  if (!(idx >= 0 && idx < totalParts)) return bad(res, 400, "part index out of range");
-
-  const tmp = path.join(cfg.dataDir, "tmp", `${up.id}.${idx}`);
-  try {
-    let received = 0;
-    const hasher = crypto.createHash("sha256");
-
-    req.on("data", (d) => {
-      received += d.length;
-      hasher.update(d);
-    });
-
-    await pipeline(req, fs.createWriteStream(tmp));
-    if (received === 0 && up.size > 0) return bad(res, 400, "empty part");
-
-    const computedPartHash = hasher.digest("hex");
-    const expectedPartHash = req.headers["x-part-sha256"] || req.headers["x-part-hash"];
-
-    if (expectedPartHash && expectedPartHash.toLowerCase() !== computedPartHash.toLowerCase()) {
-      await fsp.rm(tmp, { force: true });
-      return res.status(422).json({
-        error: { code: "HASH_MISMATCH", message: "Part SHA-256 mismatch", computed: computedPartHash },
-      });
-    }
-
-    const partName =
-      totalParts > 1
-        ? `${up.name}.part${String(idx + 1).padStart(3, "0")}`
-        : up.name;
-    const caption =
-      totalParts > 1
-        ? `tm1;f=${up.name.slice(0, 200)};p=${idx + 1}/${totalParts};drop=${req.dropLink.code}\n📁 ${up.name} (Part ${idx + 1}/${totalParts})`
-        : `tm1;f=${up.name.slice(0, 200)};p=1/1;drop=${req.dropLink.code}\n📁 ${up.name}`;
-    const msgId = await sendDocument(tmp, partName, caption, peer);
-
-    const prev = await UploadPart.findOne({ upload_id: up.id, idx }, { msg_id: 1 }).lean();
-    if (prev) deleteMessages([prev.msg_id], peer);
-
-    await UploadPart.findOneAndUpdate(
-      { upload_id: up.id, idx },
-      { $set: { upload_id: up.id, idx, msg_id: msgId, size: received, part_hash: computedPartHash } },
-      { upsert: true }
-    );
-
-    res.json({ msgId, size: received, partHash: computedPartHash });
-  } catch (e) {
-    console.error("[drop upload part]", e);
-    bad(res, e.status || 500, e.message);
-  } finally {
-    fsp.rm(tmp, { force: true }).catch(() => {});
-  }
+  await uploadReply(res, async () => ({
+    ...(await receivePart(req, up)),
+    ticket: signDropTicket(req.dropLink),
+  }));
 });
 
-// Public drop upload completion
+api.get("/drop/:code/uploads/:id", verifyDropTicket, async (req, res) => {
+  const up = await loadDropUpload(req, res);
+  if (!up) return;
+  res.json({ ...(await uploadStatus(up)), ticket: signDropTicket(req.dropLink) });
+});
+
 api.post("/drop/:code/uploads/:id/complete", verifyDropTicket, async (req, res) => {
-  const up = await Upload.findOne({ id: req.params.id }).lean();
-  if (!up || up.user_id !== req.dropLink.owner_id || up.parent_id !== req.dropLink.folder_id) {
-    return bad(res, 404, "upload not found");
-  }
-
-  const parts = await UploadPart.find({ upload_id: up.id }).sort({ idx: 1 }).lean();
-  const expected = up.size === 0 ? 0 : Math.ceil(up.size / up.chunk_size);
-  const total = parts.reduce((s, p) => s + p.size, 0);
-
-  if (parts.length !== expected || total !== up.size) {
-    return bad(res, 400, `incomplete upload: ${parts.length}/${expected} parts, ${total}/${up.size} bytes`);
-  }
-
-  try {
-    const { node, cursor } = await createFileNode({
-      parentId: up.parent_id,
-      name: up.name,
-      size: up.size,
-      mime: up.mime,
-      ownerId: up.user_id,
-      parts,
-      hash: up.hash,
-      clientModifiedAt: up.client_modified_at,
-    });
-
-    await UploadPart.deleteMany({ upload_id: up.id });
-    await Upload.findOneAndDelete({ id: up.id });
-
-    await incrementDropLinkUploadCount(req.dropLink.id);
-    emitSyncChange(up.user_id, cursor);
-    res.json({ ok: true, node });
-  } catch (e) {
-    bad(res, 500, e.message);
-  }
+  const up = await loadDropUpload(req, res);
+  if (!up) return;
+  await uploadReply(res, async () => {
+    const node = await completeUpload(up, { wait: !prefersAsync(req) });
+    if (node) return { ok: true, node };
+    res.status(202);
+    return { status: "finalizing", uploadId: up.id };
+  });
 });
 
-// Public drop abort upload
 api.delete("/drop/:code/uploads/:id", verifyDropTicket, async (req, res) => {
-  const up = await Upload.findOne({ id: req.params.id }).lean();
-  if (!up || up.user_id !== req.dropLink.owner_id) return bad(res, 404, "upload not found");
-  const msgIds = (await UploadPart.find({ upload_id: up.id }, { msg_id: 1 }).lean()).map((r) => r.msg_id);
-  await UploadPart.deleteMany({ upload_id: up.id });
-  await Upload.findOneAndDelete({ id: up.id });
-  let peer;
-  try { peer = await getUserPeer(up.user_id); } catch (e) {}
-  deleteMessages(msgIds, peer);
+  const up = await loadDropUpload(req, res);
+  if (!up) return;
+  await discardUpload(up);
   res.json({ ok: true });
 });
 
@@ -825,7 +894,7 @@ api.get("/folders/tree", auth, async (req, res) => {
   const folders = await Node.find({
     type: "folder",
     deleted_at: null,
-    $or: [{ owner_id: req.user.id }, { owner_id: null }],
+    owner_id: req.user.id,
   })
     .select("id parent_id name")
     .sort({ name: 1 })
@@ -835,10 +904,10 @@ api.get("/folders/tree", auth, async (req, res) => {
 
 api.post("/folders/:id/auto-organize", auth, async (req, res) => {
   try {
-    const folder = await getNode(req.params.id);
-    if (!folder || folder.type !== "folder" || folder.deleted_at) {
-      return bad(res, 404, "Folder not found");
-    }
+    const folder = await requireOwnedNode(req.params.id, req.user.id, {
+      type: "folder",
+      allowRoot: true,
+    });
     const items = await children(folder.id, req.user.id);
     const files = items.filter((n) => n.type === "file");
     if (files.length === 0) {
@@ -933,17 +1002,17 @@ api.post("/uploads", auth, async (req, res) => {
     deviceId, replaceNodeId, baseVersion, onNameConflict,
   } = req.body || {};
 
-  const parent = await getNode(parentId);
-  if (!parent || parent.type !== "folder" || parent.deleted_at)
-    return bad(res, 404, "parent not found");
+  await requireOwnedNode(parentId, req.user.id, { type: "folder", allowRoot: true });
   if (!name || !(Number.isFinite(size) && size >= 0))
     return bad(res, 400, "name and size required");
 
-  // Check version conflict early if replacing a node
-  if (replaceNodeId && baseVersion !== undefined && baseVersion !== null) {
-    const existing = await getNode(replaceNodeId);
-    if (!existing) return bad(res, 404, "target file to replace not found");
-    if (existing.version !== Number(baseVersion)) {
+  // Check ownership and version conflict early if replacing a node
+  if (replaceNodeId) {
+    const existing = await requireOwnedNode(replaceNodeId, req.user.id, {
+      type: "file",
+      includeDeleted: true,
+    });
+    if (baseVersion !== undefined && baseVersion !== null && existing.version !== Number(baseVersion)) {
       return res.status(409).json({
         error: {
           code: "VERSION_CONFLICT",
@@ -984,218 +1053,254 @@ api.post("/uploads", auth, async (req, res) => {
     }
   }
 
-  const id = uid();
-  await new Upload({
-    id,
-    name: String(name),
-    parent_id: parentId,
-    size,
-    mime: mime || null,
-    chunk_size: cfg.chunkBytes,
-    user_id: req.user.id,
-    hash: hash || null,
-    base_version: baseVersion !== undefined ? Number(baseVersion) : null,
-    replace_node_id: replaceNodeId || null,
-    on_name_conflict: onNameConflict || "rename",
-    client_modified_at: clientModifiedAt ? Number(clientModifiedAt) : null,
-    device_id: deviceId || req.headers["x-device-id"] || null,
-    created_at: now(),
-  }).save();
-
-  res.json({ id, chunkSize: cfg.chunkBytes, dedup: false });
+  res.json(
+    await createUpload({
+      name: String(name),
+      parent_id: parentId,
+      size,
+      mime: mime || null,
+      user_id: req.user.id,
+      hash: hash || null,
+      base_version: baseVersion !== undefined ? Number(baseVersion) : null,
+      replace_node_id: replaceNodeId || null,
+      on_name_conflict: onNameConflict || "rename",
+      client_modified_at: clientModifiedAt ? Number(clientModifiedAt) : null,
+      device_id: deviceId || req.headers["x-device-id"] || null,
+    })
+  );
 });
 
-api.put("/uploads/:id/parts/:idx", auth, async (req, res) => {
-  const up = await Upload.findOne({ id: req.params.id }).lean();
-  if (!up) return bad(res, 404, "upload not found");
-  if (!tg.client) return bad(res, 503, tg.error || "Telegram storage offline");
+const prefersAsync = (req) => String(req.headers.prefer || "").toLowerCase().includes("respond-async");
 
-  let peer;
+/** Send the result of an upload step, keeping the error shapes existing clients rely on. */
+async function uploadReply(res, step) {
   try {
-    peer = await getUserPeer(up.user_id);
-  } catch (peerErr) {
-    return bad(res, 400, peerErr.message || "No Telegram channel connected");
-  }
-
-  const idx = Number(req.params.idx);
-  const totalParts = Math.max(1, Math.ceil(up.size / up.chunk_size));
-  if (!(idx >= 0 && idx < totalParts)) return bad(res, 400, "part index out of range");
-
-  const tmp = path.join(cfg.dataDir, "tmp", `${up.id}.${idx}`);
-  try {
-    let received = 0;
-    const hasher = crypto.createHash("sha256");
-
-    req.on("data", (d) => {
-      received += d.length;
-      hasher.update(d);
-    });
-
-    await pipeline(req, fs.createWriteStream(tmp));
-    if (received === 0 && up.size > 0) return bad(res, 400, "empty part");
-
-    const computedPartHash = hasher.digest("hex");
-    const expectedPartHash = req.headers["x-part-sha256"] || req.headers["x-part-hash"];
-
-    if (expectedPartHash && expectedPartHash.toLowerCase() !== computedPartHash.toLowerCase()) {
-      await fsp.rm(tmp, { force: true });
-      return res.status(422).json({
-        error: { code: "HASH_MISMATCH", message: "Part SHA-256 mismatch", computed: computedPartHash },
-      });
-    }
-
-    const partName =
-      totalParts > 1
-        ? `${up.name}.part${String(idx + 1).padStart(3, "0")}`
-        : up.name;
-    const caption =
-      totalParts > 1
-        ? `tm1;f=${up.name.slice(0, 200)};p=${idx + 1}/${totalParts}\n📁 ${up.name} (Part ${idx + 1}/${totalParts})`
-        : `tm1;f=${up.name.slice(0, 200)};p=1/1\n📁 ${up.name}`;
-    const msgId = await sendDocument(tmp, partName, caption, peer);
-
-    // Retried part? Drop the superseded Telegram message.
-    const prev = await UploadPart.findOne({ upload_id: up.id, idx }, { msg_id: 1 }).lean();
-    if (prev) deleteMessages([prev.msg_id], peer);
-
-    await UploadPart.findOneAndUpdate(
-      { upload_id: up.id, idx },
-      { $set: { upload_id: up.id, idx, msg_id: msgId, size: received, part_hash: computedPartHash } },
-      { upsert: true }
-    );
-
-    res.json({ msgId, size: received, partHash: computedPartHash });
+    const body = await step();
+    res.json(body);
   } catch (e) {
-    console.error("[upload part]", e);
-    bad(res, e.status || 500, e.message);
-  } finally {
-    fsp.rm(tmp, { force: true }).catch(() => {});
-  }
-});
-
-api.get("/uploads/:id", auth, async (req, res) => {
-  const up = await Upload.findOne({ id: req.params.id }).lean();
-  if (!up) return bad(res, 404, "upload not found");
-  const parts = await UploadPart.find({ upload_id: up.id })
-    .select("idx msg_id size part_hash")
-    .sort({ idx: 1 })
-    .lean();
-  res.json({
-    uploadId: up.id,
-    size: up.size,
-    chunkSize: up.chunk_size,
-    parts,
-    expectedParts: Math.max(1, Math.ceil(up.size / up.chunk_size)),
-  });
-});
-
-api.post("/uploads/:id/complete", auth, async (req, res) => {
-  const up = await Upload.findOne({ id: req.params.id }).lean();
-  if (!up) return bad(res, 404, "upload not found");
-  const parts = await UploadPart.find({ upload_id: up.id }).sort({ idx: 1 }).lean();
-  const expected = up.size === 0 ? 0 : Math.ceil(up.size / up.chunk_size);
-  const total = parts.reduce((s, p) => s + p.size, 0);
-
-  if (parts.length !== expected || total !== up.size)
-    return bad(res, 400, `incomplete upload: ${parts.length}/${expected} parts, ${total}/${up.size} bytes`);
-
-  try {
-    const { node, cursor } = await createFileNode({
-      parentId: up.parent_id,
-      name: up.name,
-      size: up.size,
-      mime: up.mime,
-      ownerId: up.user_id,
-      parts,
-      hash: up.hash,
-      clientModifiedAt: up.client_modified_at,
-      deviceId: up.device_id,
-      replaceNodeId: up.replace_node_id,
-      baseVersion: up.base_version,
-    });
-
-    await UploadPart.deleteMany({ upload_id: up.id });
-    await Upload.findOneAndDelete({ id: up.id });
-
-    emitSyncChange(up.user_id, cursor);
-    res.json(node);
-  } catch (e) {
+    if (res.headersSent || res.destroyed) return;
     if (e.code === "VERSION_CONFLICT") {
       return res.status(409).json({ error: { code: e.code, message: e.message, current: e.current } });
     }
-    bad(res, 500, e.message);
+    if (e.code === "HASH_MISMATCH") {
+      return res.status(422).json({ error: { code: e.code, message: e.message, computed: e.computed } });
+    }
+    if (!e.status || e.status >= 500) console.error("[upload]", e.message);
+    res.status(e.status || 500).json({
+      error: e.message,
+      ...(typeof e.code === "string" ? { code: e.code } : {}),
+      ...(e.missing ? { missing: e.missing } : {}),
+    });
   }
+}
+
+async function loadUpload(req, res) {
+  const up = await Upload.findOne({ id: req.params.id }).lean();
+  if (!up) bad(res, 404, "upload not found");
+  else if (up.user_id !== req.user.id) bad(res, 403, "Forbidden");
+  else return up;
+  return null;
+}
+
+api.put("/uploads/:id/parts/:idx", auth, async (req, res) => {
+  const up = await loadUpload(req, res);
+  if (!up) return;
+  if (!tg.client) return bad(res, 503, tg.error || "Telegram storage offline");
+  if (!(await getUserChannelId(up.user_id))) {
+    return bad(res, 400, "No Telegram channel linked for this user");
+  }
+  await uploadReply(res, () => receivePart(req, up));
+});
+
+api.get("/uploads/:id", auth, async (req, res) => {
+  const up = await loadUpload(req, res);
+  if (up) res.json(await uploadStatus(up));
+});
+
+api.post("/uploads/:id/complete", auth, async (req, res) => {
+  const up = await loadUpload(req, res);
+  if (!up) return;
+  await uploadReply(res, async () => {
+    const node = await completeUpload(up, { wait: !prefersAsync(req) });
+    if (node) return node;
+    res.status(202);
+    return { status: "finalizing", uploadId: up.id };
+  });
 });
 
 api.delete("/uploads/:id", auth, async (req, res) => {
-  const up = await Upload.findOne({ id: req.params.id }).lean();
-  if (!up) return bad(res, 404, "upload not found");
-  const msgIds = (await UploadPart.find({ upload_id: up.id }, { msg_id: 1 }).lean()).map((r) => r.msg_id);
-  await UploadPart.deleteMany({ upload_id: up.id });
-  await Upload.findOneAndDelete({ id: up.id });
-  let peer;
-  try { peer = await getUserPeer(up.user_id); } catch(e) {}
-  deleteMessages(msgIds, peer);
+  const up = await loadUpload(req, res);
+  if (!up) return;
+  await discardUpload(up);
   res.json({ ok: true });
+});
+
+/* ----------------------------------------------- playable video segments */
+
+async function describeSegments(node) {
+  const job = await VideoJob.findOne({ file_id: node.id }).lean();
+  const eligible =
+    isVideoFile(node.name, node.mime) && (Boolean(job) || (await getChunksForNodeOrBlob(node)).length > 1);
+  return {
+    eligible,
+    status: job?.status || "none",
+    error: sanitizeVideoError(job?.error),
+    segments: (job?.parts || []).map((p) => ({
+      idx: p.idx,
+      fileId: p.file_id,
+      filename: p.filename,
+      size: p.size,
+      durationSec: p.durationSec ?? null,
+    })),
+  };
+}
+
+api.get("/files/:id/segments", auth, async (req, res) => {
+  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file" });
+  res.json(await describeSegments(node));
+});
+
+// Start (or retry) splitting, including for big videos uploaded before this existed.
+api.post("/files/:id/segments", auth, async (req, res) => {
+  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file" });
+  const { eligible, status } = await describeSegments(node);
+  if (!eligible) return bad(res, 400, "This file does not need splitting");
+  if (["none", "failed", "unavailable", "too_large"].includes(status)) {
+    const old = await VideoJob.findOne({ file_id: node.id }).lean();
+    await resetVideoJob(node.id);
+    await maybeCreateVideoJob(node, old?.api_key_id || null, {
+      callbackUrl: old?.callback_url,
+      generatePostingCopy: old ? old.generate_posting_copy : false,
+    });
+  }
+  res.status(202).json(await describeSegments(node));
 });
 
 /* ------------------------------------------------------- ranged downloads */
 
-async function serveNodeContent(req, res, node) {
+async function serveNodeContent(req, res, node, { blobIdOverride = null, sizeOverride = null } = {}) {
   if (!node || node.type !== "file" || node.deleted_at) return bad(res, 404, "file not found");
   if (!tg.client) return bad(res, 503, tg.error || "Telegram storage not connected");
 
-  let chunks = await Chunk.find({ file_id: node.id }).sort({ idx: 1 }).lean();
-  if (chunks.length === 0 && node.blob_id) {
-    chunks = await Chunk.find({ blob_id: node.blob_id }).sort({ idx: 1 }).lean();
-  }
-  const total = node.size;
-  if (total > 0 && chunks.length === 0) {
-    return bad(res, 502, "File chunks not found");
+  const chunks = await getChunksForNodeOrBlob(node, blobIdOverride);
+  const total = sizeOverride !== null && sizeOverride !== undefined ? sizeOverride : node.size;
+  const totalChunkBytes = chunks.reduce((s, c) => s + (c.size || 0), 0);
+  if (total > 0 && (chunks.length === 0 || totalChunkBytes !== total)) {
+    return bad(res, 502, "File chunks missing or corrupted");
   }
 
-  let peer = tg.channel;
-  if (node.owner_id) {
-    try {
-      peer = await resolvePeer(await getUserPeer(node.owner_id));
-    } catch (_) {
-      peer = tg.channel;
+  const ownerChannelId = node.owner_id ? await getUserChannelId(node.owner_id) : null;
+  const peerCache = new Map();
+  const resolveChunkPeer = async (c) => {
+    const cid = c.channel_id || ownerChannelId;
+    if (!cid) {
+      if (!node.owner_id && tg.channel) return tg.channel;
+      throw Object.assign(new Error("No Telegram channel connected for this file"), { status: 503 });
     }
-  }
-  if (!peer) {
-    return bad(res, 503, "No Telegram channel connected for this file");
-  }
+    if (peerCache.has(cid)) return peerCache.get(cid);
+    const resolved = await resolvePeerForChannelId(cid);
+    peerCache.set(cid, resolved);
+    return resolved;
+  };
 
   let start = 0, end = Math.max(total - 1, 0), status = 200;
   const range = req.headers.range;
   if (range && total > 0) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
     if (m && (m[1] || m[2])) {
-      if (m[1]) { start = Number(m[1]); end = m[2] ? Number(m[2]) : total - 1; }
-      else { start = Math.max(total - Number(m[2]), 0); end = total - 1; }
+      if (m[1]) {
+        start = Number(m[1]);
+        end = m[2] ? Number(m[2]) : total - 1;
+      } else {
+        start = Math.max(total - Number(m[2]), 0);
+        end = total - 1;
+      }
       end = Math.min(end, total - 1);
-      if (start > end || start >= total)
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        start > end ||
+        start >= total
+      ) {
         return res.status(416).set("Content-Range", `bytes */${total}`).end();
+      }
       status = 206;
     }
   }
 
+  // Pre-resolve required chunk peers before sending headers (H1)
+  if (req.method !== "HEAD" && total > 0) {
+    try {
+      let posPre = 0;
+      for (const c of chunks) {
+        const cStart = posPre, cEnd = posPre + c.size - 1;
+        posPre += c.size;
+        if (cEnd < start) continue;
+        if (cStart > end) break;
+        await resolveChunkPeer(c);
+      }
+    } catch (e) {
+      return bad(res, e.status || 503, e.message || "No Telegram channel connected for this file");
+    }
+  } else if (chunks.length === 0 && !ownerChannelId && !(!node.owner_id && tg.channel)) {
+    return bad(res, 503, "No Telegram channel connected for this file");
+  }
+
   const safeAscii = (node.name || "download").replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
   const encodedName = encodeURIComponent(node.name || "download");
+  const contentType = inferMime(node.name, node.mime);
+  const SAFE_INLINE_MIMES = new Set([
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+    "video/x-matroska",
+    "video/x-msvideo",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/wav",
+    "audio/ogg",
+    "audio/flac",
+    "application/pdf",
+  ]);
+  const disposition =
+    req.query.dl === "1" || !SAFE_INLINE_MIMES.has(contentType) ? "attachment" : "inline";
 
-  res.status(status).set({
+  const responseHeaders = {
     "Accept-Ranges": "bytes",
-    "Content-Type": node.mime || "application/octet-stream",
+    "Content-Type": contentType,
     "Content-Length": String(total === 0 ? 0 : end - start + 1),
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox; media-src 'self'; img-src 'self'",
     "Content-Disposition":
-      `${req.query.dl === "1" ? "attachment" : "inline"}; ` +
+      `${disposition}; ` +
       `filename="${safeAscii}"; filename*=UTF-8''${encodedName}`,
-  });
-  if (status === 206) res.set("Content-Range", `bytes ${start}-${end}/${total}`);
-  if (req.method === "HEAD" || total === 0) return res.end();
+  };
+  if (status === 206) {
+    responseHeaders["Content-Range"] = `bytes ${start}-${end}/${total}`;
+  }
+
+  let headersSent = false;
+  const sendHeadersOnce = () => {
+    if (headersSent) return;
+    headersSent = true;
+    res.status(status).set(responseHeaders);
+  };
+
+  if (req.method === "HEAD" || total === 0) {
+    sendHeadersOnce();
+    return res.end();
+  }
 
   let closed = false;
-  res.on("close", () => (closed = true));
+  res.on("close", () => {
+    if (!res.writableEnded) closed = true;
+  });
   try {
     let pos = 0;
     for (const c of chunks) {
@@ -1203,42 +1308,90 @@ async function serveNodeContent(req, res, node) {
       pos += c.size;
       if (cEnd < start) continue;
       if (cStart > end) break;
+      const chunkPeer = await resolveChunkPeer(c);
       await streamRange(
         c.msg_id,
         Math.max(start - cStart, 0),
         Math.min(end - cStart, c.size - 1),
         async (buf) => {
           if (closed) return false;
-          if (!res.write(buf)) await once(res, "drain");
-          return !closed;
+          sendHeadersOnce();
+          return await writeWithDrainOrClose(res, buf, () => closed);
         },
-        peer
+        chunkPeer
       );
       if (closed) break;
     }
-    if (!closed) res.end();
+    if (!closed) {
+      sendHeadersOnce();
+      res.end();
+    }
   } catch (e) {
     console.error("[download]", e.message);
+    if (!headersSent && !res.headersSent) {
+      return bad(res, e.status || 502, e.message || "Failed to stream file from Telegram");
+    }
     if (!res.writableEnded) {
       res.destroy(e);
     }
   }
 }
 
-api.get("/files/:id/content", auth, async (req, res) => {
-  serveNodeContent(req, res, await getNode(req.params.id));
+api.get("/files/:id/content", authMedia, async (req, res) => {
+  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file" });
+  if (req.query.version !== undefined) {
+    const ver = await FileVersion.findOne({
+      node_id: node.id,
+      version: Number(req.query.version),
+    }).lean();
+    if (!ver) return bad(res, 404, "File version not found");
+    return serveNodeContent(req, res, node, {
+      blobIdOverride: ver.blob_id,
+      sizeOverride: ver.size,
+    });
+  }
+  return serveNodeContent(req, res, node);
 });
 
-api.get("/share/:id/content", async (req, res) => {
+api.get("/nodes/:id/versions/:version/content", authMedia, async (req, res) => {
+  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file", includeDeleted: true });
+  const ver = await FileVersion.findOne({
+    node_id: node.id,
+    version: Number(req.params.version),
+  }).lean();
+  if (!ver) return bad(res, 404, "File version not found");
+  return serveNodeContent(req, res, node, {
+    blobIdOverride: ver.blob_id,
+    sizeOverride: ver.size,
+  });
+});
+
+function setPublicShareHeaders(res) {
+  res.set({
+    "X-Robots-Tag": "noindex",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+  });
+}
+
+api.options(["/share/:id/content", "/share/:id/content/:filename"], (_req, res) => {
+  setPublicShareHeaders(res);
+  res.status(204).end();
+});
+
+api.get(["/share/:id/content", "/share/:id/content/:filename"], async (req, res) => {
+  setPublicShareHeaders(res);
   const share = await getShare(req.params.id);
   if (!share) return bad(res, 404, "share link not found");
   serveNodeContent(req, res, await getNode(share.file_id));
 });
 
-api.get("/folders/:id/download", auth, async (req, res) => {
-  const rootFolder = await getNode(req.params.id);
-  if (!rootFolder || rootFolder.type !== "folder" || rootFolder.deleted_at)
-    return bad(res, 404, "folder not found");
+api.get("/folders/:id/download", authMedia, async (req, res) => {
+  const rootFolder = await requireOwnedNode(req.params.id, req.user.id, {
+    type: "folder",
+    allowRoot: true,
+  });
   if (!tg.client) return bad(res, 503, tg.error || "Telegram storage not connected");
 
   let peer = tg.channel;
@@ -1279,35 +1432,32 @@ api.get("/folders/:id/download", auth, async (req, res) => {
         archive.append("", { name: childPath + "/" });
         await addFolder(child.id, childPath);
       } else {
-        let fileChunks = await Chunk.find({ file_id: child.id }).sort({ idx: 1 }).lean();
-        if (fileChunks.length === 0 && child.blob_id) {
-          fileChunks = await Chunk.find({ blob_id: child.blob_id }).sort({ idx: 1 }).lean();
+        const fileChunks = await getChunksForNodeOrBlob(child);
+        const sumBytes = fileChunks.reduce((s, c) => s + (c.size || 0), 0);
+        if (child.size > 0 && (fileChunks.length === 0 || sumBytes !== child.size)) {
+          continue;
         }
         const { PassThrough } = await import("node:stream");
         const pt = new PassThrough();
 
         archive.append(pt, { name: childPath });
 
-        let filePeer = peer;
-        if (child.owner_id && child.owner_id !== rootFolder.owner_id) {
-          try {
-            filePeer = await resolvePeer(await getUserPeer(child.owner_id));
-          } catch (_) {}
-        }
+        const childOwnerCid = child.owner_id ? await getUserChannelId(child.owner_id) : null;
 
         try {
           for (const c of fileChunks) {
             if (closed) break;
             if (c.size > 0) {
+              const cid = c.channel_id || childOwnerCid;
+              const chunkPeer = cid ? await resolvePeerForChannelId(cid) : peer;
               await streamRange(
                 c.msg_id,
                 0,
                 c.size - 1,
                 async (buf) => {
-                  if (!pt.write(buf)) await once(pt, "drain");
-                  return !closed;
+                  return await writeWithDrainOrClose(pt, buf, () => closed);
                 },
-                filePeer
+                chunkPeer
               );
             }
           }
@@ -1324,4 +1474,11 @@ api.get("/folders/:id/download", auth, async (req, res) => {
   } finally {
     archive.finalize();
   }
+});
+
+rawApi.use((err, _req, res, _next) => {
+  if (res.headersSent) return;
+  const status = err?.status || 500;
+  if (status >= 500) console.error("[api error]", err);
+  res.status(status).json({ error: err?.message || "Internal server error" });
 });

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -7,6 +9,13 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'database_helper.dart';
 import 'api_service.dart';
 import 'sync/sync_engine.dart';
+import 'sync/sync_setup.dart';
+import 'upload_queue.dart';
+import 'widgets/drive_actions.dart';
+import 'widgets/track_folder.dart';
+import 'widgets/connect_telegram.dart';
+import 'widgets/update_banner.dart';
+import 'updater.dart';
 import 'widgets/sync_dialog.dart';
 import 'widgets/error_banner.dart';
 import 'widgets/server_config_dialog.dart';
@@ -52,10 +61,51 @@ void main() async {
   await ApiService().init();
   await ThemeController.instance.init();
   runApp(const TeleMoonApp());
+  Updater.instance.start();
 }
 
-class TeleMoonApp extends StatelessWidget {
+final _navigator = GlobalKey<NavigatorState>();
+
+/// Ends the session on this device: nothing of it keeps running, and the app is back at the door.
+Future<void> signOut({String? notice}) async {
+  SyncEngine.instance.stop();
+  UploadQueue.instance.clear();
+  await ApiService().clearToken();
+  unawaited(_navigator.currentState?.pushAndRemoveUntil(
+    MaterialPageRoute(builder: (_) => AuthScreen(notice: notice)),
+    (_) => false,
+  ));
+}
+
+class TeleMoonApp extends StatefulWidget {
   const TeleMoonApp({super.key});
+
+  @override
+  State<TeleMoonApp> createState() => _TeleMoonAppState();
+}
+
+class _TeleMoonAppState extends State<TeleMoonApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    void expired() => signOut(notice: 'Your session has ended. Please sign in again.');
+    ApiService().onSessionExpired = expired;
+    SyncEngine.instance.onUnauthorized = expired;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    SyncEngine.instance.onAppResumed();
+    Updater.instance.onAppResumed();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -74,6 +124,7 @@ class TeleMoonApp extends StatelessWidget {
         }
 
         return MaterialApp(
+          navigatorKey: _navigator,
           title: 'TeleMoon',
           debugShowCheckedModeBanner: false,
           themeMode: ThemeController.instance.mode,
@@ -192,7 +243,9 @@ class TeleMoonApp extends StatelessWidget {
 // AUTH SCREEN
 // ---------------------------------------------------------
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key});
+  /// Why the user is here again, for example because the session ended.
+  final String? notice;
+  const AuthScreen({super.key, this.notice});
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
@@ -201,18 +254,48 @@ class AuthScreen extends StatefulWidget {
 class _AuthScreenState extends State<AuthScreen> {
   final _handleController = TextEditingController();
   final _passController = TextEditingController();
+  final _repeatController = TextEditingController();
+  final _inviteController = TextEditingController();
   bool _loading = false;
-  String? _error;
+  bool _signingUp = false;
+  String _signupMode = 'open';
+  late String? _error = widget.notice;
 
-  Future<void> _login() async {
+  @override
+  void dispose() {
+    _handleController.dispose();
+    _passController.dispose();
+    _repeatController.dispose();
+    _inviteController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _switchTo({required bool signingUp}) async {
+    setState(() {
+      _signingUp = signingUp;
+      _error = null;
+    });
+    if (!signingUp) return;
+    final mode = await ApiService().signupMode();
+    if (mounted) setState(() => _signupMode = mode);
+  }
+
+  Future<void> _submit() async {
+    if (_loading) return;
     if (_handleController.text.trim().isEmpty || _passController.text.isEmpty) {
       setState(() => _error = 'Please enter both handle and password.');
+      return;
+    }
+    if (_signingUp && _passController.text != _repeatController.text) {
+      setState(() => _error = 'The two passwords are not the same.');
       return;
     }
 
     setState(() { _loading = true; _error = null; });
     try {
-      final res = await ApiService().login(_handleController.text, _passController.text);
+      final res = _signingUp
+          ? await ApiService().signUp(_handleController.text, _passController.text, inviteCode: _inviteController.text)
+          : await ApiService().login(_handleController.text, _passController.text);
       if (!mounted) return;
 
       final user = res['user'];
@@ -231,7 +314,7 @@ class _AuthScreenState extends State<AuthScreen> {
         );
       }
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -248,7 +331,9 @@ class _AuthScreenState extends State<AuthScreen> {
       body: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24.0),
-          child: Container(
+          child: Column(children: [
+          ConstrainedBox(constraints: const BoxConstraints(maxWidth: 444), child: const UpdateBanner()),
+          Container(
             constraints: const BoxConstraints(maxWidth: 420),
             padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 34),
             decoration: BoxDecoration(
@@ -299,13 +384,17 @@ class _AuthScreenState extends State<AuthScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Your Telegram storage, as a drive.',
+                  _signingUp ? 'Step 1 of 2: pick a name and password.\nNext you connect Telegram.' : 'Your Telegram storage, as a drive.',
                   textAlign: TextAlign.center,
                   style: theme.textTheme.bodyMedium?.copyWith(color: mutedColor),
                 ),
                 const SizedBox(height: 24),
                 TextField(
                   controller: _handleController,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  textCapitalization: TextCapitalization.none,
+                  textInputAction: TextInputAction.next,
                   decoration: InputDecoration(
                     hintText: 'moonfriend',
                     prefixText: '@ ',
@@ -319,18 +408,51 @@ class _AuthScreenState extends State<AuthScreen> {
                   obscureText: true,
                   decoration: const InputDecoration(hintText: 'Password'),
                   style: GoogleFonts.jetBrainsMono(fontSize: 14),
-                  onSubmitted: (_) => _login(),
+                  onSubmitted: (_) => _signingUp ? null : _submit(),
                 ),
+                if (_signingUp) ...[
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: _repeatController,
+                    obscureText: true,
+                    decoration: const InputDecoration(hintText: 'Password again'),
+                    style: GoogleFonts.jetBrainsMono(fontSize: 14),
+                    onSubmitted: (_) => _submit(),
+                  ),
+                  if (_signupMode == 'invite') ...[
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _inviteController,
+                      autocorrect: false,
+                      decoration: const InputDecoration(hintText: 'Invite code'),
+                      style: GoogleFonts.jetBrainsMono(fontSize: 14),
+                    ),
+                  ],
+                  if (_signupMode == 'closed') ...[
+                    const SizedBox(height: 14),
+                    const Text('This server is not taking new accounts right now.', textAlign: TextAlign.center),
+                  ],
+                ],
                 if (_error != null) ...[
                   const SizedBox(height: 14),
                   ErrorBanner(error: _error!, onDismiss: () => setState(() => _error = null)),
                 ],
                 const SizedBox(height: 18),
                 ElevatedButton(
-                  onPressed: _loading ? null : _login,
+                  onPressed: _loading || (_signingUp && _signupMode == 'closed') ? null : _submit,
                   child: _loading
                       ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: isDark ? const Color(0xFF241D0E) : Colors.white))
-                      : const Text('Enter'),
+                      : Text(_signingUp ? 'Create account' : 'Log in'),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton(
+                  onPressed: _loading ? null : () => _switchTo(signingUp: !_signingUp),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: theme.colorScheme.onSurface,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                  ),
+                  child: Text(_signingUp ? 'I have an account' : 'Sign up'),
                 ),
                 const SizedBox(height: 18),
                 InkWell(
@@ -369,6 +491,7 @@ class _AuthScreenState extends State<AuthScreen> {
               ],
             ),
           ),
+          ]),
         ),
       ),
     );
@@ -481,6 +604,14 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
     }
   }
 
+  bool get _mayPaste => ApiService().currentUser?['is_admin'] != false;
+
+  Future<void> _connected(String id, String title) async {
+    await ApiService().setUser({...?ApiService().currentUser, 'channel_id': id});
+    if (!mounted) return;
+    Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => DriveScreen(channelName: title)));
+  }
+
   Future<void> _connectCustom() async {
     final input = _linkController.text.trim();
     if (input.isEmpty) return;
@@ -509,7 +640,7 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
         MaterialPageRoute(builder: (_) => DriveScreen(channelName: assignedTitle)),
       );
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _connecting = false);
     }
@@ -539,7 +670,7 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
         MaterialPageRoute(builder: (_) => DriveScreen(channelName: channelTitle)),
       );
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _connecting = false);
     }
@@ -562,7 +693,7 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
         MaterialPageRoute(builder: (_) => DriveScreen(channelName: name)),
       );
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _connecting = false);
     }
@@ -726,39 +857,50 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
                     ),
                     const SizedBox(height: 22),
 
-                    // Manual connect fields
-                    TextField(
-                      controller: _linkController,
-                      decoration: InputDecoration(
-                        hintText: _serverMode == 'bot'
-                            ? '@channel  ·  -100...  ·  t.me/c/...'
-                            : 'https://t.me/+...  ·  https://t.me/c/...  ·  @channel',
-                        prefixIcon: Icon(Icons.link, color: mutedColor),
-                      ),
-                      style: GoogleFonts.jetBrainsMono(fontSize: 14),
-                      onSubmitted: (_) => _connectCustom(),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: _nameController,
-                      decoration: InputDecoration(
-                        hintText: 'Optional Label (e.g. Personal Cloud)',
-                        prefixIcon: Icon(Icons.label_outline, color: mutedColor),
-                      ),
-                      style: GoogleFonts.jetBrainsMono(fontSize: 14),
-                      onSubmitted: (_) => _connectCustom(),
-                    ),
-                    if (_error != null) ...[
-                      const SizedBox(height: 14),
-                      ErrorBanner(error: _error!, onDismiss: () => setState(() => _error = null)),
+                    if (_serverMode == 'bot') ...[
+                      ConnectTelegram(onConnected: _connected),
+                      const SizedBox(height: 22),
                     ],
-                    const SizedBox(height: 18),
-                    ElevatedButton(
-                      onPressed: _connecting ? null : _connectCustom,
-                      child: _connecting
-                          ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: isDark ? const Color(0xFF241D0E) : Colors.white))
-                          : const Text('Connect Channel'),
-                    ),
+
+                    // Pasting any channel is for the server's admins only
+                    if (_mayPaste) ...[
+                      if (_serverMode == 'bot') ...[
+                        Text('Admin: or paste a channel the bot is already in.', style: TextStyle(fontSize: 12, color: mutedColor)),
+                        const SizedBox(height: 10),
+                      ],
+                      TextField(
+                        controller: _linkController,
+                        decoration: InputDecoration(
+                          hintText: _serverMode == 'bot'
+                              ? '@channel  ·  -100...  ·  t.me/c/...'
+                              : 'https://t.me/+...  ·  https://t.me/c/...  ·  @channel',
+                          prefixIcon: Icon(Icons.link, color: mutedColor),
+                        ),
+                        style: GoogleFonts.jetBrainsMono(fontSize: 14),
+                        onSubmitted: (_) => _connectCustom(),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _nameController,
+                        decoration: InputDecoration(
+                          hintText: 'Optional Label (e.g. Personal Cloud)',
+                          prefixIcon: Icon(Icons.label_outline, color: mutedColor),
+                        ),
+                        style: GoogleFonts.jetBrainsMono(fontSize: 14),
+                        onSubmitted: (_) => _connectCustom(),
+                      ),
+                      if (_error != null) ...[
+                        const SizedBox(height: 14),
+                        ErrorBanner(error: _error!, onDismiss: () => setState(() => _error = null)),
+                      ],
+                      const SizedBox(height: 18),
+                      ElevatedButton(
+                        onPressed: _connecting ? null : _connectCustom,
+                        child: _connecting
+                            ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: isDark ? const Color(0xFF241D0E) : Colors.white))
+                            : const Text('Connect Channel'),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -766,6 +908,7 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
               const SizedBox(height: 24),
 
               // Available Telegram dialogs
+              if (_mayPaste && _serverMode != 'bot' || _serverOffline)
               Container(
                 constraints: const BoxConstraints(maxWidth: 680),
                 padding: const EdgeInsets.all(22),
@@ -829,45 +972,6 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
                                 style: GoogleFonts.jetBrainsMono(fontSize: 12, color: mutedColor),
                               ),
                             ],
-                          ],
-                        ),
-                      ),
-                    ] else if (_serverMode == 'bot') ...[
-                      Container(
-                        padding: const EdgeInsets.all(16),
-                        decoration: BoxDecoration(
-                          color: isDark ? const Color(0xFF171C30) : const Color(0xFFF5EFE6),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: isDark ? const Color(0xFF262D4A) : const Color(0xFFE5DFD3)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Icon(Icons.smart_toy_outlined, size: 18, color: moonColor),
-                                const SizedBox(width: 8),
-                                Text(
-                                  'Bot Mode Active',
-                                  style: GoogleFonts.spaceGrotesk(
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 14,
-                                    color: isDark ? const Color(0xFFE9ECFA) : const Color(0xFF1C1917),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 10),
-                            Text(
-                              'Telegram bots cannot automatically list your account chats. To link your channel:',
-                              style: GoogleFonts.spaceGrotesk(fontSize: 13, color: mutedColor),
-                            ),
-                            const SizedBox(height: 10),
-                            _buildBotStep('1', 'Add your TeleMoon bot as an Admin to your Telegram channel.', isDark, moonColor),
-                            const SizedBox(height: 8),
-                            _buildBotStep('2', 'Paste the channel https://t.me/c/... link, @username, or ID (-100...) in the input box above.', isDark, moonColor),
-                            const SizedBox(height: 8),
-                            _buildBotStep('3', 'Click "Connect Channel".', isDark, moonColor),
                           ],
                         ),
                       ),
@@ -1011,42 +1115,6 @@ class _LinkStorageScreenState extends State<LinkStorageScreen> {
       ),
     );
   }
-
-  Widget _buildBotStep(String step, String text, bool isDark, Color moonColor) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Container(
-          width: 20,
-          height: 20,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: moonColor.withValues(alpha: 0.15),
-            shape: BoxShape.circle,
-          ),
-          child: Text(
-            step,
-            style: TextStyle(
-              color: moonColor,
-              fontSize: 11,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            text,
-            style: GoogleFonts.spaceGrotesk(
-              fontSize: 13,
-              height: 1.4,
-              color: isDark ? const Color(0xFFE9ECFA) : const Color(0xFF1C1917),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
 }
 
 // ---------------------------------------------------------
@@ -1081,40 +1149,48 @@ class _DriveScreenState extends State<DriveScreen> {
     super.initState();
     _folderStack.add({'id': 'root', 'name': widget.channelName});
     _fetchDrive();
-    _initSyncEngine();
+    unawaited(setUpSync());
+    UploadQueue.instance.onStored = _onStored;
   }
 
-  void _initSyncEngine() {
-    final engine = SyncEngine.instance;
-    engine.loadTrackingRules();
-    if (ApiService().isAuthenticated && ApiService().token != null) {
-      final userProfile = Platform.environment['USERPROFILE'] ?? 'C:\\Users\\Public';
-      final defaultRoot = Directory('$userProfile\\TeleMoon');
-      engine.configure(
-        baseUrl: ApiService().baseUrl,
-        token: ApiService().token!,
-        deviceId: 'telemoon_${Platform.operatingSystem}',
-        syncRoot: defaultRoot,
-      );
-    }
+  @override
+  void dispose() {
+    if (UploadQueue.instance.onStored == _onStored) UploadQueue.instance.onStored = null;
+    super.dispose();
   }
 
-  Future<void> _fetchDrive() async {
+  void _onStored(String folderId) {
+    if (mounted && folderId == _currentFolderId) _fetchDrive(quiet: true);
+  }
+
+  Future<void> _pickAndUpload() async {
+    final folderId = _currentFolderId; // the user may open another folder while choosing
+    final picked = await openFiles();
+    if (picked.isEmpty) return;
+    UploadQueue.instance.add(picked.map((x) => (file: File(x.path), name: x.name)), folderId);
+  }
+
+  Future<void> _newFolder() async {
+    if (await showNewFolderDialog(context, _currentFolderId)) await _fetchDrive(quiet: true);
+  }
+
+  Future<void> _fetchDrive({bool quiet = false}) async {
+    final folderId = _currentFolderId;
     setState(() {
-      _loading = true;
+      _loading = !quiet;
       _error = null;
     });
 
     try {
-      final res = await ApiService().getChildren(_currentFolderId);
-      if (mounted) {
+      final res = await ApiService().getChildren(folderId);
+      if (mounted && folderId == _currentFolderId) {
         setState(() {
           _children = res['children'] ?? [];
           _loading = false;
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && folderId == _currentFolderId) {
         setState(() {
           _error = e.toString().replaceFirst('Exception: ', '');
           _loading = false;
@@ -1182,6 +1258,12 @@ class _DriveScreenState extends State<DriveScreen> {
     );
   }
 
+  Future<void> _trackFolder() async {
+    if (!await trackDeviceFolder(context)) return;
+    await SyncEngine.instance.sync(linkedOnly: true);
+    if (mounted) await _fetchDrive();
+  }
+
   void _openSyncDialog() {
     showDialog(
       context: context,
@@ -1205,14 +1287,10 @@ class _DriveScreenState extends State<DriveScreen> {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final moonColor = isDark ? const Color(0xFFF0D9A8) : const Color(0xFFC48722);
-    final moonDeepColor = isDark ? const Color(0xFFC9A96A) : const Color(0xFF966310);
     final mutedColor = isDark ? const Color(0xFF9099BE) : const Color(0xFF736B5E);
     final lineColor = isDark ? const Color(0xFF262D4A) : const Color(0xFFE5DFD3);
     final userHandle = ApiService().handle ?? 'user';
     final userAvatarChar = userHandle.isNotEmpty ? userHandle[0].toUpperCase() : 'U';
-
-    final currentTrackingPath = _currentRelPath.isEmpty ? widget.channelName : _currentRelPath;
-    final isCurrentFolderTracked = _isFolderTracked(currentTrackingPath);
 
     final isCompact = MediaQuery.of(context).size.width < 560;
 
@@ -1231,8 +1309,11 @@ class _DriveScreenState extends State<DriveScreen> {
         title: Row(
           children: [
             Icon(Icons.nightlight_round, color: moonColor, size: 24),
-            const SizedBox(width: 8),
-            Text('TeleMoon', style: theme.textTheme.titleLarge),
+            // A phone has no room for the name beside the buttons.
+            if (!isCompact) ...[
+              const SizedBox(width: 8),
+              Text('TeleMoon', style: theme.textTheme.titleLarge),
+            ],
           ],
         ),
         bottom: PreferredSize(
@@ -1310,13 +1391,15 @@ class _DriveScreenState extends State<DriveScreen> {
                 _goToStorageSettings();
               } else if (value == 'server') {
                 await showDialog(context: context, builder: (_) => const ServerConfigDialog());
-                if (mounted) setState(() {});
+                if (!ApiService().isAuthenticated) {
+                  await signOut(notice: 'Sign in to the new server.');
+                } else if (mounted) {
+                  setState(() {});
+                }
+              } else if (value == 'updates') {
+                await showUpdateCheck(context);
               } else if (value == 'logout') {
-                final nav = Navigator.of(context);
-                await ApiService().clearToken();
-                nav.pushReplacement(
-                  MaterialPageRoute(builder: (_) => const AuthScreen()),
-                );
+                await signOut();
               }
             },
             itemBuilder: (context) => [
@@ -1373,6 +1456,16 @@ class _DriveScreenState extends State<DriveScreen> {
                 ),
               ),
               PopupMenuItem<String>(
+                value: 'updates',
+                child: Row(
+                  children: [
+                    Icon(Icons.system_update_alt, size: 18, color: mutedColor),
+                    const SizedBox(width: 10),
+                    const Text('Check for updates'),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
                 value: 'logout',
                 child: Row(
                   children: [
@@ -1389,7 +1482,8 @@ class _DriveScreenState extends State<DriveScreen> {
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // BREADCRUMB BAR & "TRACK THIS FOLDER" ACTION
+          const UpdateBanner(),
+          // BREADCRUMB BAR & "TRACK A FOLDER" ACTION
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
             decoration: BoxDecoration(
@@ -1448,44 +1542,32 @@ class _DriveScreenState extends State<DriveScreen> {
                 ),
 
                 const SizedBox(width: 8),
+                IconButton(
+                  tooltip: 'New folder',
+                  icon: Icon(Icons.create_new_folder_outlined, size: 20, color: mutedColor),
+                  onPressed: _newFolder,
+                ),
 
-                // "TRACK THIS FOLDER" BUTTON
-                if (isCompact)
+                // Opens the device's folder picker. Drive items have their own bookmark buttons.
+                if (!canTrackDeviceFolders)
+                  const SizedBox.shrink()
+                else if (isCompact)
                   IconButton(
-                    tooltip: isCurrentFolderTracked ? 'Tracked for Sync (tap to untrack)' : 'Track this folder',
-                    icon: Icon(
-                      isCurrentFolderTracked ? Icons.check_circle_rounded : Icons.bookmark_add_outlined,
-                      size: 20,
-                      color: isCurrentFolderTracked ? (isDark ? const Color(0xFFF0D9A8) : const Color(0xFF966310)) : mutedColor,
-                    ),
-                    onPressed: () => _toggleFolderTracking(currentTrackingPath),
+                    tooltip: 'Track a folder',
+                    icon: Icon(Icons.bookmark_add_outlined, size: 20, color: mutedColor),
+                    onPressed: _trackFolder,
                   )
                 else
                   OutlinedButton.icon(
-                    onPressed: () => _toggleFolderTracking(currentTrackingPath),
-                    icon: Icon(
-                      isCurrentFolderTracked ? Icons.check_circle_rounded : Icons.bookmark_add_outlined,
-                      size: 16,
-                      color: isCurrentFolderTracked ? (isDark ? const Color(0xFFF0D9A8) : const Color(0xFF966310)) : mutedColor,
-                    ),
+                    onPressed: _trackFolder,
+                    icon: Icon(Icons.bookmark_add_outlined, size: 16, color: mutedColor),
                     label: Text(
-                      isCurrentFolderTracked ? 'Tracked for Sync' : 'Track this folder',
-                      style: TextStyle(
-                        color: isCurrentFolderTracked
-                            ? (isDark ? const Color(0xFFF0D9A8) : const Color(0xFF966310))
-                            : (isDark ? const Color(0xFFE9ECFA) : const Color(0xFF1C1917)),
-                        fontSize: 12,
-                        fontWeight: isCurrentFolderTracked ? FontWeight.w700 : FontWeight.w500,
-                      ),
+                      'Track a folder',
+                      style: TextStyle(color: isDark ? const Color(0xFFE9ECFA) : const Color(0xFF1C1917), fontSize: 12),
                     ),
                     style: OutlinedButton.styleFrom(
-                      side: BorderSide(
-                        color: isCurrentFolderTracked ? moonDeepColor : lineColor,
-                        width: 1.2,
-                      ),
-                      backgroundColor: isCurrentFolderTracked
-                          ? (isDark ? const Color(0xFF1D2340) : const Color(0xFFF5EFE6))
-                          : (isDark ? const Color(0xFF171C30) : Colors.white),
+                      side: BorderSide(color: lineColor, width: 1.2),
+                      backgroundColor: isDark ? const Color(0xFF171C30) : Colors.white,
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                     ),
@@ -1543,7 +1625,7 @@ class _DriveScreenState extends State<DriveScreen> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'Use "Sync Settings" or "Track this folder" to mirror files.',
+                      'Upload something, or let sync bring your files here.',
                       style: GoogleFonts.spaceGrotesk(fontSize: 12, color: isDark ? const Color(0xFF6B749E) : const Color(0xFF9E9585)),
                     ),
                   ],
@@ -1553,7 +1635,7 @@ class _DriveScreenState extends State<DriveScreen> {
           else
             Expanded(
               child: GridView.builder(
-                padding: const EdgeInsets.all(22),
+                padding: const EdgeInsets.fromLTRB(22, 22, 22, 88), // the last row stays clear of Upload
                 gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                   maxCrossAxisExtent: 220,
                   crossAxisSpacing: 14,
@@ -1566,7 +1648,7 @@ class _DriveScreenState extends State<DriveScreen> {
                   final isFolder = node['type'] == 'folder';
                   final name = node['name'] as String? ?? 'Unknown';
                   final sizeBytes = node['size'] as num?;
-                  final sizeStr = sizeBytes != null ? '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB' : '';
+                  final sizeStr = sizeBytes != null ? formatSize(sizeBytes) : '';
 
                   final itemRelPath = _currentRelPath.isEmpty ? name : '$_currentRelPath/$name';
                   final isTracked = _isFolderTracked(itemRelPath);
@@ -1584,7 +1666,19 @@ class _DriveScreenState extends State<DriveScreen> {
             ),
         ],
       ),
-      bottomNavigationBar: Container(
+      floatingActionButton: FloatingActionButton.extended(
+        tooltip: 'Upload files to $_currentFolderName',
+        backgroundColor: moonColor,
+        foregroundColor: isDark ? const Color(0xFF241D0E) : Colors.white,
+        elevation: 0,
+        highlightElevation: 0,
+        onPressed: _pickAndUpload,
+        icon: const Icon(Icons.upload),
+        label: const Text('Upload'),
+      ),
+      bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [
+        const UploadsPanel(),
+        Container(
         height: 38,
         padding: const EdgeInsets.symmetric(horizontal: 22),
         decoration: BoxDecoration(
@@ -1657,7 +1751,8 @@ class _DriveScreenState extends State<DriveScreen> {
             ),
           ],
         ),
-      ),
+        ),
+      ]),
     );
   }
 
@@ -1682,17 +1777,7 @@ class _DriveScreenState extends State<DriveScreen> {
         if (isFolder) {
           _openFolder(node['id'] as String, name);
         } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'File: $name ($meta)',
-                style: TextStyle(color: isDark ? const Color(0xFFE9ECFA) : Colors.white),
-              ),
-              backgroundColor: isDark ? const Color(0xFF1D2340) : const Color(0xFF1C1917),
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            ),
-          );
+          showFileSheet(context, node);
         }
       },
       borderRadius: BorderRadius.circular(14),

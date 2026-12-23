@@ -1,3 +1,4 @@
+import "./_setup.js";
 import assert from "node:assert";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -97,6 +98,7 @@ try {
   assert.equal(signup.status, 201);
   const token = signup.data.token;
   createdUserId = signup.data.user.id;
+  await User.updateOne({ id: createdUserId }, { $set: { is_admin: true } });
 
   // Create test subfolder
   const { node: dropFolder } = await createFolderNode({
@@ -228,7 +230,7 @@ try {
     }
   );
   assert.equal(putAfter.status, 200);
-  assert.ok(putAfter.data.msgId);
+  assert.equal(putAfter.data.partHash, payloadHash);
 
   const compAfter = await req(
     "POST",

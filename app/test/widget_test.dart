@@ -25,7 +25,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('TeleMoon'), findsWidgets);
-      expect(find.text('Enter'), findsOneWidget);
+      expect(find.text('Log in'), findsOneWidget);
+      expect(find.text('Sign up'), findsOneWidget);
 
       final initialDark = ThemeController.instance.isDark;
       final themeBtn = find.byTooltip(initialDark ? 'Switch to Creamy Light Mode' : 'Switch to Blue-Black Dark Mode');
@@ -55,7 +56,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final enterBtn = find.widgetWithText(ElevatedButton, 'Enter');
+      final enterBtn = find.widgetWithText(ElevatedButton, 'Log in');
       expect(enterBtn, findsOneWidget);
 
       await tester.tap(enterBtn);

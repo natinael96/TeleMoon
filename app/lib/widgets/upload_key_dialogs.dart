@@ -1,10 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../api_service.dart';
 import 'error_banner.dart';
@@ -736,7 +736,6 @@ class DropUploadScreen extends StatefulWidget {
 class _DropUploadScreenState extends State<DropUploadScreen> {
   final _keyCtrl = TextEditingController();
   final _pinCtrl = TextEditingController();
-  final _filePathCtrl = TextEditingController();
   final _noteNameCtrl = TextEditingController(text: 'note.txt');
   final _noteBodyCtrl = TextEditingController();
 
@@ -748,12 +747,10 @@ class _DropUploadScreenState extends State<DropUploadScreen> {
   double _progress = 0;
   String? _error;
   String? _successMsg;
-  List<File> _localFiles = [];
 
   @override
   void initState() {
     super.initState();
-    _loadLocalSuggestions();
     if (widget.initialCode != null && widget.initialCode!.trim().isNotEmpty) {
       _keyCtrl.text = widget.initialCode!.trim();
       _lookupKey(widget.initialCode!.trim());
@@ -764,51 +761,15 @@ class _DropUploadScreenState extends State<DropUploadScreen> {
   void dispose() {
     _keyCtrl.dispose();
     _pinCtrl.dispose();
-    _filePathCtrl.dispose();
     _noteNameCtrl.dispose();
     _noteBodyCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _loadLocalSuggestions() async {
-    final candidates = <Directory>[];
-    try {
-      candidates.add(await getApplicationDocumentsDirectory());
-    } catch (_) {}
-    if (Platform.isAndroid) {
-      candidates.add(Directory('/storage/emulated/0/Download'));
-      candidates.add(Directory('/storage/emulated/0/Documents'));
-    } else if (Platform.isWindows) {
-      final home = Platform.environment['USERPROFILE'];
-      if (home != null && home.isNotEmpty) {
-        candidates.add(Directory('$home\\Downloads'));
-        candidates.add(Directory('$home\\Desktop'));
-      }
-    } else {
-      final home = Platform.environment['HOME'];
-      if (home != null && home.isNotEmpty) {
-        candidates.add(Directory('$home/Downloads'));
-        candidates.add(Directory('$home/Desktop'));
-      }
-    }
-
-    final found = <File>[];
-    for (final dir in candidates) {
-      try {
-        if (await dir.exists()) {
-          await for (final entity in dir.list(followLinks: false)) {
-            if (entity is File) {
-              found.add(entity);
-              if (found.length >= 25) break;
-            }
-          }
-        }
-      } catch (_) {}
-      if (found.length >= 25) break;
-    }
-
-    if (mounted) {
-      setState(() => _localFiles = found);
+  Future<void> _pickAndSend() async {
+    for (final picked in await openFiles()) {
+      if (!mounted || _error != null) return;
+      await _uploadSelectedFile(File(picked.path), picked.name);
     }
   }
 
@@ -868,7 +829,7 @@ class _DropUploadScreenState extends State<DropUploadScreen> {
     }
   }
 
-  Future<void> _uploadSelectedFile(File file) async {
+  Future<void> _uploadSelectedFile(File file, String name) async {
     if (_dropInfo == null || _ticket == null) return;
     if (!await file.exists()) {
       setState(() => _error = 'File not found: ${file.path}');
@@ -885,6 +846,7 @@ class _DropUploadScreenState extends State<DropUploadScreen> {
         code: _dropInfo!['code'].toString(),
         ticket: _ticket!,
         file: file,
+        name: name,
         onProgress: (sent, total) {
           if (mounted && total > 0) {
             setState(() => _progress = sent / total);
@@ -1102,62 +1064,14 @@ class _DropUploadScreenState extends State<DropUploadScreen> {
                       Text('Uploading...', style: TextStyle(fontSize: 12, color: mutedColor)),
                     ],
                     const SizedBox(height: 18),
-                    Text('Send a File by Path', style: theme.textTheme.titleMedium),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _filePathCtrl,
-                            decoration: const InputDecoration(
-                              hintText: '/path/to/file or tap a recent file below',
-                            ),
-                            style: GoogleFonts.jetBrainsMono(fontSize: 12),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        ElevatedButton(
-                          onPressed: _uploading
-                              ? null
-                              : () {
-                                  final p = _filePathCtrl.text.trim();
-                                  if (p.isNotEmpty) _uploadSelectedFile(File(p));
-                                },
-                          child: const Text('Send'),
-                        ),
-                      ],
+                    ElevatedButton.icon(
+                      onPressed: _uploading ? null : () {
+                        setState(() => _error = null);
+                        _pickAndSend();
+                      },
+                      icon: const Icon(Icons.upload_file, size: 18),
+                      label: const Text('Choose files'),
                     ),
-
-                    if (_localFiles.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      Text(
-                        'Quick Pick (Downloads / Documents):',
-                        style: TextStyle(fontSize: 12, color: mutedColor),
-                      ),
-                      const SizedBox(height: 6),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxHeight: 160),
-                        child: ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: _localFiles.length,
-                          separatorBuilder: (_, _) => Divider(height: 1, color: lineColor),
-                          itemBuilder: (_, i) {
-                            final f = _localFiles[i];
-                            final name = f.path.split(Platform.pathSeparator).last;
-                            return ListTile(
-                              dense: true,
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                              leading: Icon(Icons.insert_drive_file_outlined, size: 18, color: moonColor),
-                              title: Text(name, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
-                              trailing: TextButton(
-                                onPressed: _uploading ? null : () => _uploadSelectedFile(f),
-                                child: const Text('Upload'),
-                              ),
-                            );
-                          },
-                        ),
-                      ),
-                    ],
 
                     const SizedBox(height: 18),
                     Divider(height: 1, color: lineColor),
@@ -1179,7 +1093,7 @@ class _DropUploadScreenState extends State<DropUploadScreen> {
                       ),
                     ),
                     const SizedBox(height: 10),
-                    ElevatedButton.icon(
+                    OutlinedButton.icon(
                       onPressed: _uploading ? null : _uploadNote,
                       icon: const Icon(Icons.send, size: 16),
                       label: const Text('Upload Note'),

@@ -1,0 +1,87 @@
+# Publishes a new app version on GitHub whenever the app changes on main. Installed apps look at the newest
+# release and offer it to the user. Versions count up by themselves: 1.1.<number of this run>.
+name: Release app
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", ".github/workflows/release-app.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-app
+
+env:
+  FLUTTER_VERSION: 3.38.9
+  VERSION: 1.1.${{ github.run_number }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: app } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: "${{ env.FLUTTER_VERSION }}", cache: true }
+      - run: flutter pub get --enforce-lockfile
+      - run: dart analyze lib test
+      - run: flutter test --no-pub
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    defaults: { run: { working-directory: app } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: "${{ env.FLUTTER_VERSION }}", cache: true }
+      - run: flutter build windows --release --build-name=$env:VERSION --build-number=${{ github.run_number }}
+      - run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath TeleMoon-$env:VERSION-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: app/TeleMoon-*.zip, if-no-files-found: error }
+
+  # Every version must be signed with the same key, or Android refuses the update. Needs the repository secrets
+  # ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS; without them this part is skipped.
+  android:
+    needs: test
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: app } }
+    env:
+      KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+    steps:
+      - if: env.KEYSTORE == ''
+        run: echo "::warning::No Android signing key in the repository secrets, so this release has no Android app."
+        working-directory: .
+      - if: env.KEYSTORE != ''
+        uses: actions/checkout@v4
+      - if: env.KEYSTORE != ''
+        uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - if: env.KEYSTORE != ''
+        uses: subosito/flutter-action@v2
+        with: { flutter-version: "${{ env.FLUTTER_VERSION }}", cache: true }
+      - if: env.KEYSTORE != ''
+        run: |
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$RUNNER_TEMP/release.keystore" "$STORE_PASSWORD" "$KEY_ALIAS" "$STORE_PASSWORD" > android/key.properties
+          flutter build apk --release --build-name=$VERSION --build-number=$((1000 + GITHUB_RUN_NUMBER))
+          mv build/app/outputs/flutter-apk/app-release.apk TeleMoon-$VERSION-android.apk
+      - if: env.KEYSTORE != ''
+        uses: actions/upload-artifact@v4
+        with: { name: android, path: app/TeleMoon-*.apk, if-no-files-found: error }
+
+  publish:
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      # A draft first, so that no app sees a release whose files are still uploading.
+      - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: |
+          gh release create "app-v$VERSION" files/* --draft --target "$GITHUB_SHA" --title "TeleMoon $VERSION" --generate-notes
+          gh release edit "app-v$VERSION" --draft=false --latest

@@ -1,3 +1,4 @@
+import "./_setup.js";
 import assert from "node:assert";
 import bcrypt from "bcryptjs";
 import {
@@ -112,7 +113,7 @@ const drop1 = await createDropLink({
   title: "Client Drop",
 });
 assert.ok(drop1.id, "Drop link created");
-assert.ok(/^\d{4,5}$/.test(drop1.code), "Generated 4-digit code: " + drop1.code);
+assert.ok(/^[A-Za-z0-9]{8,}$/.test(drop1.code), "Generated high-entropy code: " + drop1.code);
 assert.equal(drop1.folder_id, folder1.node.id);
 assert.equal(drop1.owner_id, userId);
 

@@ -2,6 +2,8 @@ import 'models.dart';
 
 class Planner {
   /// Pure reconciliation function: (Local, Base, Remote) => `List<SyncOp>`
+  ///
+  /// Renames and moves are not planned here: the engine applies them before planning.
   static List<SyncOp> plan(
     List<SyncEntry> entries, {
     String deviceName = 'Desktop',
@@ -11,7 +13,6 @@ class Planner {
     final dateStr =
         '${currentTime.year}-${currentTime.month.toString().padLeft(2, '0')}-${currentTime.day.toString().padLeft(2, '0')}';
 
-    final moves = <SyncOp>[];
     final folderCreates = <SyncOp>[];
     final transfers = <SyncOp>[];
     final deletes = <SyncOp>[];
@@ -20,31 +21,29 @@ class Planner {
       if (e.excluded) continue;
 
       if (e.isFolder) {
-        _planFolder(e, folderCreates, deletes, moves);
+        _planFolder(e, folderCreates, deletes);
       } else {
-        _planFile(e, moves, transfers, deletes, deviceName, dateStr);
+        _planFile(e, transfers, deletes, deviceName, dateStr);
       }
     }
 
     // Ordering:
-    // 1. Moves first
-    // 2. Folder creates (parents before children)
-    // 3. File transfers (uploads/downloads)
-    // 4. Deletes (children before parents)
+    // 1. Folder creates (parents before children)
+    // 2. File transfers (uploads/downloads)
+    // 3. Deletes (children before parents)
     folderCreates.sort((a, b) {
-      final pA = (a.payload['path'] as String? ?? '').split('/').length;
-      final pB = (b.payload['path'] as String? ?? '').split('/').length;
+      final pA = ((a.payload['relPath'] ?? a.payload['path']) as String? ?? '').split('/').length;
+      final pB = ((b.payload['relPath'] ?? b.payload['path']) as String? ?? '').split('/').length;
       return pA.compareTo(pB);
     });
 
     deletes.sort((a, b) {
-      final pA = (a.payload['path'] as String? ?? '').split('/').length;
-      final pB = (b.payload['path'] as String? ?? '').split('/').length;
+      final pA = ((a.payload['relPath'] ?? a.payload['path']) as String? ?? '').split('/').length;
+      final pB = ((b.payload['relPath'] ?? b.payload['path']) as String? ?? '').split('/').length;
       return pB.compareTo(pA); // deeper children first
     });
 
     return [
-      ...moves,
       ...folderCreates,
       ...transfers,
       ...deletes,
@@ -55,27 +54,11 @@ class Planner {
     SyncEntry e,
     List<SyncOp> folderCreates,
     List<SyncOp> deletes,
-    List<SyncOp> moves,
   ) {
     final localPresent = e.localPresent;
     final remotePresent = e.nodeId != null && !e.remoteDeleted;
 
     if (e.hasBase) {
-      // Check for remote rename/move
-      if (remotePresent && e.remoteName != null && e.baseName != null && e.remoteName != e.baseName) {
-        moves.add(SyncOp(
-          entryId: e.entryId,
-          kind: SyncOpKind.moveLocal,
-          payload: {
-            'nodeId': e.nodeId,
-            'fromName': e.baseName,
-            'toName': e.remoteName,
-            'relPath': e.localRelPath,
-          },
-          idempotencyKey: 'mov_loc_${e.nodeId}_${e.remoteVersion}',
-        ));
-      }
-
       if (localPresent && !remotePresent) {
         // Remote folder was deleted
         deletes.add(SyncOp(
@@ -89,7 +72,7 @@ class Planner {
         deletes.add(SyncOp(
           entryId: e.entryId,
           kind: SyncOpKind.deleteRemote,
-          payload: {'nodeId': e.nodeId, 'version': e.baseVersion},
+          payload: {'nodeId': e.nodeId, 'version': e.baseVersion, 'relPath': e.localRelPath, 'type': 'folder'},
           idempotencyKey: 'del_rem_${e.nodeId}_${e.baseVersion}',
         ));
       }
@@ -117,13 +100,20 @@ class Planner {
           },
           idempotencyKey: 'mk_loc_${e.nodeId}',
         ));
+      } else if (localPresent && remotePresent) {
+        // Same folder on both sides: remember it, or a later delete would be undone.
+        folderCreates.add(SyncOp(
+          entryId: e.entryId,
+          kind: SyncOpKind.adopt,
+          payload: {'nodeId': e.nodeId, 'relPath': e.localRelPath},
+          idempotencyKey: 'adopt_${e.nodeId}_${e.remoteVersion}',
+        ));
       }
     }
   }
 
   static void _planFile(
     SyncEntry e,
-    List<SyncOp> moves,
     List<SyncOp> transfers,
     List<SyncOp> deletes,
     String deviceName,
@@ -131,6 +121,7 @@ class Planner {
   ) {
     final localPresent = e.localPresent;
     final remotePresent = e.nodeId != null && !e.remoteDeleted;
+    if (localPresent && e.localHash == null) return; // unreadable right now; look again next time
 
     final localModified = localPresent &&
         (e.baseHash == null || e.localHash != e.baseHash || e.localSize != e.baseSize);
@@ -163,6 +154,17 @@ class Planner {
         return;
       }
 
+      // 3a. New version with the content we already have (a rename, a restore)
+      if (!localModified && !localDeleted && remoteModified && e.remoteHash != null && e.remoteHash == e.localHash) {
+        transfers.add(SyncOp(
+          entryId: e.entryId,
+          kind: SyncOpKind.adopt,
+          payload: {'nodeId': e.nodeId, 'version': e.remoteVersion, 'hash': e.remoteHash},
+          idempotencyKey: 'adopt_${e.nodeId}_${e.remoteVersion}',
+        ));
+        return;
+      }
+
       // 3. Local unchanged, remote modified
       if (!localModified && !localDeleted && remoteModified) {
         transfers.add(SyncOp(
@@ -185,7 +187,7 @@ class Planner {
         deletes.add(SyncOp(
           entryId: e.entryId,
           kind: SyncOpKind.deleteRemote,
-          payload: {'nodeId': e.nodeId, 'baseVersion': e.baseVersion},
+          payload: {'nodeId': e.nodeId, 'baseVersion': e.baseVersion, 'relPath': e.localRelPath},
           idempotencyKey: 'del_rem_${e.nodeId}_${e.baseVersion}',
         ));
         return;

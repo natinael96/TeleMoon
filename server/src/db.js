@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { nanoid } from "nanoid";
@@ -6,7 +7,10 @@ import mongoose from "mongoose";
 import { cfg } from "./config.js";
 
 fs.mkdirSync(cfg.dataDir, { recursive: true });
-fs.mkdirSync(`${cfg.dataDir}/tmp`, { recursive: true });
+fs.mkdirSync(cfg.tmpDir, { recursive: true });
+fs.mkdirSync(path.join(cfg.tmpDir, "sessions"), { recursive: true });
+fs.mkdirSync(path.join(cfg.tmpDir, "direct"), { recursive: true });
+fs.mkdirSync(path.join(cfg.tmpDir, "jobs"), { recursive: true });
 
 export const now = () => Date.now();
 export const uid = () => nanoid(12);
@@ -22,6 +26,8 @@ const userSchema = new mongoose.Schema({
   pass_hash: { type: String, required: true },
   channel_id: { type: String, default: null },
   telegram_id: { type: String, default: null },
+  is_admin: { type: Boolean, default: false },
+  token_version: { type: Number, default: 1 },
   created_at: { type: Number, required: true },
 });
 
@@ -45,8 +51,17 @@ const nodeSchema = new mongoose.Schema({
   client_modified_at: { type: Number, default: null },
   deleted_at: { type: Number, default: null },
   blob_id: { type: String, default: null },
+  hidden: { type: Boolean, default: false },
+  source_file_id: { type: String, default: null },
+  telegram_post_key: { type: String },
 });
 nodeSchema.index({ parent_id: 1 });
+nodeSchema.index({ owner_id: 1, parent_id: 1, deleted_at: 1 });
+nodeSchema.index({ source_file_id: 1 });
+nodeSchema.index(
+  { telegram_post_key: 1 },
+  { unique: true, partialFilterExpression: { telegram_post_key: { $type: "string" } } }
+);
 
 const chunkSchema = new mongoose.Schema({
   file_id: { type: String, required: true },
@@ -54,6 +69,7 @@ const chunkSchema = new mongoose.Schema({
   msg_id: { type: Number, required: true },
   size: { type: Number, required: true },
   blob_id: { type: String, default: null },
+  channel_id: { type: String, default: null },
 });
 chunkSchema.index({ file_id: 1, idx: 1 }, { unique: true });
 chunkSchema.index({ blob_id: 1 });
@@ -64,7 +80,18 @@ const uploadSchema = new mongoose.Schema({
   parent_id: { type: String, required: true },
   size: { type: Number, required: true },
   mime: { type: String, default: null },
-  chunk_size: { type: Number, required: true },
+  part_size: { type: Number, default: null }, // what clients send; null on rows from older versions
+  chunk_size: { type: Number, required: true }, // what one Telegram message holds; a multiple of part_size
+  status: { type: String, enum: ["active", "finalizing", "completed", "failed"], default: "active" },
+  error: { type: String, default: null },
+  error_code: { type: String, default: null },
+  error_current: { type: mongoose.Schema.Types.Mixed, default: null },
+  sent_chunks: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  server_hash: { type: String, default: null },
+  node_id: { type: String, default: null },
+  drop_link_id: { type: String, default: null },
+  drop_code: { type: String, default: null },
+  updated_at: { type: Number, default: null },
   user_id: { type: String, default: null },
   hash: { type: String, default: null },
   base_version: { type: Number, default: null },
@@ -78,9 +105,10 @@ const uploadSchema = new mongoose.Schema({
 const uploadPartSchema = new mongoose.Schema({
   upload_id: { type: String, required: true },
   idx: { type: Number, required: true },
-  msg_id: { type: Number, required: true },
+  msg_id: { type: Number, default: null },
   size: { type: Number, required: true },
   part_hash: { type: String, default: null },
+  channel_id: { type: String, default: null },
 });
 uploadPartSchema.index({ upload_id: 1, idx: 1 }, { unique: true });
 
@@ -95,7 +123,7 @@ const blobSchema = new mongoose.Schema({
 });
 blobSchema.index(
   { user_id: 1, sha256: 1, size: 1 },
-  { unique: true, sparse: true, partialFilterExpression: { sha256: { $exists: true }, verified: true } }
+  { unique: true, partialFilterExpression: { sha256: { $type: "string" }, verified: true } }
 );
 
 const fileVersionSchema = new mongoose.Schema({
@@ -145,6 +173,7 @@ const sseTicketSchema = new mongoose.Schema({
   ticket: { type: String, required: true, unique: true },
   user_id: { type: String, required: true },
   created_at: { type: Number, required: true },
+  expire_at: { type: Date, default: () => new Date(Date.now() + 120_000), index: { expires: 0 } },
 });
 
 const idempotencyKeySchema = new mongoose.Schema({
@@ -153,12 +182,126 @@ const idempotencyKeySchema = new mongoose.Schema({
   response: { type: String, required: true },
   status: { type: Number, required: true },
   created_at: { type: Number, required: true },
+  expire_at: { type: Date, default: () => new Date(Date.now() + 24 * 3600_000), index: { expires: 0 } },
 });
 
 const shareSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
   file_id: { type: String, required: true },
   created_at: { type: Number, required: true },
+  expires_at: { type: Number, default: null },
+  revoked_at: { type: Number, default: null },
+  created_by_key_id: { type: String, default: null },
+});
+shareSchema.index({ file_id: 1, revoked_at: 1 });
+
+const apiKeySchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  user_id: { type: String, required: true, index: true },
+  name: { type: String, required: true },
+  key_prefix: { type: String, required: true },
+  key_last4: { type: String, required: true },
+  key_hash: { type: String, required: true, unique: true },
+  scopes: { type: [String], default: ["upload", "create_share"] },
+  root_folder_id: { type: String, required: true },
+  root_folder_path: { type: String, default: "/" },
+  created_at: { type: Number, required: true },
+  last_used_at: { type: Number, default: null },
+  revoked_at: { type: Number, default: null },
+});
+
+const apiKeyDailyUsageSchema = new mongoose.Schema({
+  key_id: { type: String, required: true },
+  day_utc: { type: String, required: true },
+  bytes_uploaded: { type: Number, default: 0 },
+  updated_at: { type: Number, required: true },
+});
+apiKeyDailyUsageSchema.index({ key_id: 1, day_utc: 1 }, { unique: true });
+
+const apiKeyBlobSchema = new mongoose.Schema({
+  api_key_id: { type: String, required: true },
+  user_id: { type: String, required: true },
+  sha256: { type: String, required: true },
+  size: { type: Number, required: true },
+  blob_id: { type: String, required: true },
+  created_at: { type: Number, required: true },
+});
+apiKeyBlobSchema.index({ user_id: 1, api_key_id: 1, sha256: 1, size: 1 }, { unique: true });
+
+const uploadSessionSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  api_key_id: { type: String, required: true, index: true },
+  user_id: { type: String, required: true, index: true },
+  folder_id: { type: String, required: true },
+  name: { type: String, required: true },
+  size: { type: Number, required: true },
+  mime: { type: String, default: null },
+  part_size: { type: Number, required: true },
+  total_parts: { type: Number, required: true },
+  client_hash: { type: String, default: null },
+  server_sha256: { type: String, default: null },
+  ticket_hash: { type: String, required: true, unique: true },
+  ticket_expires_at: { type: Number, required: true },
+  expires_at: { type: Number, required: true, index: true },
+  status: {
+    type: String,
+    enum: ["active", "finalizing", "completed", "aborted", "expired", "failed"],
+    default: "active",
+    index: true,
+  },
+  sent_chunks: {
+    type: [{ idx: Number, msg_id: Number, size: Number, channel_id: String }],
+    default: [],
+  },
+  callback_url: { type: String, default: null },
+  share_expires_in_sec: { type: Number, default: null },
+  generate_posting_copy: { type: Boolean, default: null },
+  file_id: { type: String, default: null },
+  share_id: { type: String, default: null },
+  video_job_id: { type: String, default: null },
+  error: { type: String, default: null },
+  created_at: { type: Number, required: true },
+  updated_at: { type: Number, required: true },
+});
+
+const uploadSessionPartSchema = new mongoose.Schema({
+  session_id: { type: String, required: true },
+  idx: { type: Number, required: true },
+  size: { type: Number, required: true },
+  part_hash: { type: String, required: true },
+  uploaded_at: { type: Number, required: true },
+});
+uploadSessionPartSchema.index({ session_id: 1, idx: 1 }, { unique: true });
+
+const videoJobSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  file_id: { type: String, required: true, unique: true },
+  user_id: { type: String, required: true },
+  api_key_id: { type: String, default: null },
+  source_size: { type: Number, required: true },
+  source_sha256: { type: String, default: null },
+  callback_url: { type: String, default: null },
+  generate_posting_copy: { type: Boolean, default: null },
+  status: {
+    type: String,
+    enum: ["queued", "probing", "splitting", "uploading", "done", "failed", "unavailable", "too_large"],
+    default: "queued",
+    index: true,
+  },
+  attempts: { type: Number, default: 0 },
+  max_retries: { type: Number, default: 2 },
+  locked_by: { type: String, default: null },
+  locked_at: { type: Number, default: null },
+  lease_expires_at: { type: Number, default: null },
+  error: { type: String, default: null },
+  probe: { type: mongoose.Schema.Types.Mixed, default: null },
+  poster: { type: mongoose.Schema.Types.Mixed, default: null },
+  parts: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  posting_copy: { type: mongoose.Schema.Types.Mixed, default: null },
+  created_at: { type: Number, required: true },
+  updated_at: { type: Number, required: true },
+  started_at: { type: Number, default: null },
+  completed_at: { type: Number, default: null },
 });
 
 const dropLinkSchema = new mongoose.Schema({
@@ -183,6 +326,20 @@ const tgEntitySchema = new mongoose.Schema({
   updated_at: { type: Number, required: true },
 });
 
+// One "Connect Telegram" attempt: a one-time code, who used it, and which channel they picked.
+const tgLinkSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  code_hash: { type: String, required: true, unique: true },
+  user_id: { type: String, required: true, index: true },
+  tg_uid: { type: String, default: null, index: true },
+  state: { type: String, enum: ["waiting", "started", "linking", "done"], default: "waiting" },
+  error: { type: String, default: null },
+  channel_id: { type: String, default: null },
+  channel_title: { type: String, default: null },
+  created_at: { type: Number, required: true },
+  expires_at: { type: Date, required: true, expires: 0 },
+});
+
 const counterSchema = new mongoose.Schema({
   _id: { type: String, required: true },
   seq: { type: Number, default: 0 },
@@ -201,9 +358,23 @@ export const Device = mongoose.model("Device", deviceSchema);
 export const SseTicket = mongoose.model("SseTicket", sseTicketSchema);
 export const IdempotencyKey = mongoose.model("IdempotencyKey", idempotencyKeySchema);
 export const Share = mongoose.model("Share", shareSchema);
+export const ApiKey = mongoose.model("ApiKey", apiKeySchema);
+export const ApiKeyDailyUsage = mongoose.model("ApiKeyDailyUsage", apiKeyDailyUsageSchema);
+export const ApiKeyBlob = mongoose.model("ApiKeyBlob", apiKeyBlobSchema);
+export const UploadSession = mongoose.model("UploadSession", uploadSessionSchema);
+export const UploadSessionPart = mongoose.model("UploadSessionPart", uploadSessionPartSchema);
+export const VideoJob = mongoose.model("VideoJob", videoJobSchema);
 export const DropLink = mongoose.model("DropLink", dropLinkSchema);
 export const TgEntity = mongoose.model("TgEntity", tgEntitySchema);
+export const TgLink = mongoose.model("TgLink", tgLinkSchema);
 export const Counter = mongoose.model("Counter", counterSchema);
+
+// Mongoose builds indexes in the background and keeps quiet when MongoDB refuses one.
+for (const model of Object.values(mongoose.models)) {
+  model.on("index", (e) => {
+    if (e) console.error(`[db] index on ${model.collection.name} could not be built:`, e.message);
+  });
+}
 
 /* ==========================================================================
    CONNECTION
@@ -214,6 +385,12 @@ export let db = null;
 export async function connectDB() {
   if (!cfg.mongoUri) {
     throw new Error("MONGODB_URI is not set in environment");
+  }
+  if (process.env.NODE_ENV === "test") {
+    const dbName = new URL(cfg.mongoUri).pathname.replace(/^\/+/, "").split("?")[0];
+    if (!dbName || !dbName.endsWith("_test")) {
+      throw new Error(`Refusing to run tests against non-_test database "${dbName}"`);
+    }
   }
   await mongoose.connect(cfg.mongoUri, {
     serverSelectionTimeoutMS: 15000,
@@ -328,6 +505,38 @@ export async function getNode(id) {
   return Node.findOne({ id }).lean();
 }
 
+/**
+ * Load a node only if the caller owns it (or it's `"root"` when `allowRoot` is set).
+ * Throws 404 when missing/deleted and 403 when owned by another user.
+ */
+export async function requireOwnedNode(
+  id,
+  ownerId,
+  { type = null, includeDeleted = false, allowRoot = false } = {}
+) {
+  const node = await getNode(id);
+  if (!node || (!includeDeleted && node.deleted_at)) {
+    throw Object.assign(new Error(type === "folder" ? "Folder not found" : "Node not found"), {
+      status: 404,
+    });
+  }
+  if (node.id === "root") {
+    if (!allowRoot) {
+      throw Object.assign(new Error("Cannot modify root folder"), { status: 403 });
+    }
+    return node;
+  }
+  if (!ownerId || node.owner_id !== ownerId) {
+    throw Object.assign(new Error("Forbidden"), { status: 403 });
+  }
+  if (type && node.type !== type) {
+    throw Object.assign(new Error(`${type === "folder" ? "Folder" : "File"} not found`), {
+      status: 404,
+    });
+  }
+  return node;
+}
+
 export async function breadcrumb(id) {
   const trail = [];
   let cur = await getNode(id);
@@ -341,21 +550,23 @@ export async function breadcrumb(id) {
 export async function children(parentId, ownerId) {
   return Node.find({
     parent_id: parentId,
-    $or: [{ owner_id: ownerId }, { owner_id: null }],
+    owner_id: ownerId,
     deleted_at: null,
+    hidden: { $ne: true },
   })
     .select("id parent_id name type size mime created_at updated_at hash version deleted_at blob_id")
     .sort({ type: -1, name: 1 })
     .lean();
 }
 
-/** All node ids in a subtree (inclusive). */
-export async function subtreeIds(id) {
+/** All node ids in a subtree (inclusive), scoped to ownerId when given. */
+export async function subtreeIds(id, ownerId = null) {
   const result = [id];
   const queue = [id];
   while (queue.length) {
     const parentId = queue.shift();
-    const kids = await Node.find({ parent_id: parentId }, { id: 1 }).lean();
+    const filter = ownerId ? { parent_id: parentId, owner_id: ownerId } : { parent_id: parentId };
+    const kids = await Node.find(filter, { id: 1 }).lean();
     for (const k of kids) {
       result.push(k.id);
       queue.push(k.id);
@@ -537,8 +748,9 @@ export async function getSnapshot({ userId, afterNodeId = null, limit = 500 }) {
   const lim = Math.min(Math.max(Number(limit) || 500, 1), 1000);
 
   const filter = {
-    $or: [{ owner_id: userId }, { owner_id: null }],
+    owner_id: userId,
     deleted_at: null,
+    hidden: { $ne: true },
     id: { $ne: "root" },
   };
 
@@ -586,11 +798,122 @@ export async function getBlob(blobId) {
   return Blob.findOne({ id: blobId }).lean();
 }
 
+export async function getUserChannelId(userId) {
+  if (!userId) return null;
+  const u = await User.findOne({ id: userId }, { channel_id: 1 }).lean();
+  return u?.channel_id ? String(u.channel_id).trim() : null;
+}
+
+export async function backfillUserChunksChannel(userId, channelId) {
+  if (!userId || !channelId) return;
+  const cid = String(channelId).trim();
+  if (!cid) return;
+  const [nodes, blobs, uploads] = await Promise.all([
+    Node.find({ owner_id: userId }, { id: 1 }).lean(),
+    Blob.find({ user_id: userId }, { id: 1 }).lean(),
+    Upload.find({ user_id: userId }, { id: 1 }).lean(),
+  ]);
+  const nodeIds = nodes.map((n) => n.id);
+  const blobIds = blobs.map((b) => b.id);
+  const fileOrBlobIds = [...new Set([...nodeIds, ...blobIds])];
+  if (fileOrBlobIds.length > 0) {
+    await Chunk.updateMany(
+      {
+        $or: [{ file_id: { $in: fileOrBlobIds } }, { blob_id: { $in: blobIds } }],
+        channel_id: null,
+      },
+      { $set: { channel_id: cid } }
+    );
+  }
+  const uploadIds = uploads.map((u) => u.id);
+  if (uploadIds.length > 0) {
+    await UploadPart.updateMany(
+      { upload_id: { $in: uploadIds }, channel_id: null },
+      { $set: { channel_id: cid } }
+    );
+  }
+}
+
+/**
+ * Before chunks stored their own channel, people without a channel of their own used the server's default one.
+ * Write that down while it is still known: once they connect a channel, these files would be looked for there.
+ */
+export async function pinLegacyChunks() {
+  const channel = (await getSetting("channel")) || cfg.channel;
+  if (!channel) return;
+  for (const { id } of await User.find({ channel_id: null }, { id: 1 }).lean()) {
+    await backfillUserChunksChannel(id, channel);
+  }
+}
+
+export async function setUserChannelAndBackfill(userId, newChannelId) {
+  if (!userId || !newChannelId) return;
+  const cleanNew = String(newChannelId).trim();
+  const prevChannelId = await getUserChannelId(userId);
+  await backfillUserChunksChannel(userId, prevChannelId || cleanNew);
+  await User.updateOne({ id: userId }, { $set: { channel_id: cleanNew } });
+}
+
+export async function getChunksForNodeOrBlob(node, blobIdOverride = null) {
+  if (blobIdOverride) {
+    let chunks = await Chunk.find({ file_id: blobIdOverride }).sort({ idx: 1 }).lean();
+    if (chunks.length === 0) {
+      const byBlob = await Chunk.find({ blob_id: blobIdOverride }).sort({ idx: 1 }).lean();
+      const seen = new Set();
+      chunks = [];
+      for (const c of byBlob) {
+        if (!seen.has(c.idx)) {
+          seen.add(c.idx);
+          chunks.push(c);
+        }
+      }
+    }
+    return chunks;
+  }
+
+  let chunks = await Chunk.find({ file_id: node.id }).sort({ idx: 1 }).lean();
+  if (chunks.length === 0 && node.blob_id) {
+    const byBlob = await Chunk.find({ blob_id: node.blob_id }).sort({ idx: 1 }).lean();
+    const seen = new Set();
+    chunks = [];
+    for (const c of byBlob) {
+      if (!seen.has(c.idx)) {
+        seen.add(c.idx);
+        chunks.push(c);
+      }
+    }
+  }
+  return chunks;
+}
+
+export async function getDerivedFileIds(sourceFileIds) {
+  if (!sourceFileIds || sourceFileIds.length === 0) return [];
+  const srcSet = new Set(sourceFileIds);
+  const [linkedNodes, jobs] = await Promise.all([
+    Node.find({ source_file_id: { $in: sourceFileIds } }, { id: 1 }).lean(),
+    VideoJob.find({ file_id: { $in: sourceFileIds } }, { poster: 1, parts: 1 }).lean(),
+  ]);
+  const derived = new Set();
+  for (const n of linkedNodes) {
+    if (n.id && !srcSet.has(n.id)) derived.add(n.id);
+  }
+  for (const j of jobs) {
+    if (j.poster?.file_id && !srcSet.has(j.poster.file_id)) derived.add(j.poster.file_id);
+    for (const p of j.parts || []) {
+      if (p.file_id && !srcSet.has(p.file_id)) derived.add(p.file_id);
+    }
+  }
+  return [...derived];
+}
+
 /* ==========================================================================
    NODE MUTATIONS (JOURNALED)
    ========================================================================== */
 
 export async function createFolderNode({ parentId, name, ownerId, deviceId }) {
+  if (parentId !== "root") {
+    await requireOwnedNode(parentId, ownerId, { type: "folder", allowRoot: true });
+  }
   const id = uid();
   const t = now();
 
@@ -636,16 +959,23 @@ export async function createFileNode({
   replaceNodeId = null,
   baseVersion = null,
   blobId = null,
+  skipBlobHashIndex = false,
+  hidden = false,
+  sourceFileId = null,
+  telegramPostKey = null,
 }) {
   const t = now();
   let nodeId = replaceNodeId || uid();
   let targetBlobId = blobId;
   let version = 1;
   let action = "CREATE";
+  const defaultChannelId = await getUserChannelId(ownerId);
 
   if (replaceNodeId) {
-    const existing = await getNode(replaceNodeId);
-    if (!existing) throw Object.assign(new Error("Node to replace not found"), { status: 404 });
+    const existing = await requireOwnedNode(replaceNodeId, ownerId, {
+      type: "file",
+      includeDeleted: true,
+    });
     if (baseVersion !== null && baseVersion !== undefined && existing.version !== Number(baseVersion)) {
       throw Object.assign(new Error("Node changed since baseVersion"), {
         status: 409,
@@ -657,24 +987,49 @@ export async function createFileNode({
     action = "UPDATE";
     parentId = parentId || existing.parent_id;
     name = name || existing.name;
+
+    // Preserve previous version chunks keyed by old blob_id before replacing node chunks (M3)
+    const oldNodeChunks = await Chunk.find({ file_id: nodeId }).lean();
+    for (const oldC of oldNodeChunks) {
+      if (oldC.blob_id && oldC.blob_id !== targetBlobId) {
+        await Chunk.findOneAndUpdate(
+          { file_id: oldC.blob_id, idx: oldC.idx },
+          {
+            $setOnInsert: {
+              file_id: oldC.blob_id,
+              idx: oldC.idx,
+              msg_id: oldC.msg_id,
+              size: oldC.size,
+              blob_id: oldC.blob_id,
+              channel_id: oldC.channel_id || defaultChannelId || null,
+            },
+          },
+          { upsert: true }
+        );
+      }
+    }
+    await Chunk.deleteMany({ file_id: nodeId });
   }
 
   // Dedup or new blob
   if (!targetBlobId) {
     targetBlobId = uid();
-    await new Blob({
+    const blob = {
       id: targetBlobId,
       user_id: ownerId || "system",
-      sha256: hash,
+      sha256: skipBlobHashIndex ? null : hash,
       size,
-      verified: Boolean(hash),
+      verified: skipBlobHashIndex ? false : Boolean(hash),
       created_at: t,
-    }).save();
-
-    // Insert chunks pointing to targetBlobId (clear prior chunks when replacing an existing node)
-    if (replaceNodeId) {
-      await Chunk.deleteMany({ file_id: nodeId });
+    };
+    try {
+      await new Blob(blob).save();
+    } catch (e) {
+      if (e.code !== 11000 || !blob.verified) throw e;
+      // Identical content was stored at the same moment. Both copies are good; only one is used for dedup.
+      await new Blob({ ...blob, sha256: null, verified: false }).save();
     }
+
     for (let i = 0; i < parts.length; i++) {
       await new Chunk({
         file_id: nodeId,
@@ -682,15 +1037,25 @@ export async function createFileNode({
         msg_id: parts[i].msg_id,
         size: parts[i].size,
         blob_id: targetBlobId,
+        channel_id: parts[i].channel_id || defaultChannelId || null,
       }).save();
     }
   } else {
-    // Reusing existing blob — copy chunk mappings
-    const existingChunks = await Chunk.find({ blob_id: targetBlobId }).sort({ idx: 1 }).lean();
+    // Reusing existing blob — copy deduplicated chunk mappings
+    const existingChunks = await getChunksForNodeOrBlob({ id: nodeId, blob_id: targetBlobId }, targetBlobId);
     for (const c of existingChunks) {
       await Chunk.findOneAndUpdate(
         { file_id: nodeId, idx: c.idx },
-        { $set: { file_id: nodeId, idx: c.idx, msg_id: c.msg_id, size: c.size, blob_id: targetBlobId } },
+        {
+          $set: {
+            file_id: nodeId,
+            idx: c.idx,
+            msg_id: c.msg_id,
+            size: c.size,
+            blob_id: targetBlobId,
+            channel_id: c.channel_id || defaultChannelId || null,
+          },
+        },
         { upsert: true }
       );
     }
@@ -745,6 +1110,9 @@ export async function createFileNode({
       version,
       client_modified_at: clientModifiedAt,
       blob_id: targetBlobId,
+      hidden: Boolean(hidden),
+      source_file_id: sourceFileId || null,
+      ...(telegramPostKey ? { telegram_post_key: telegramPostKey } : {}),
       created_at: t,
       updated_at: t,
     }).save();
@@ -752,27 +1120,28 @@ export async function createFileNode({
 
   const finalNode = await getNode(nodeId);
 
-  const cursor = await appendJournal({
-    userId: ownerId || "system",
-    nodeId,
-    action,
-    parentId: finalNode.parent_id,
-    name: finalNode.name,
-    type: "file",
-    size: finalNode.size,
-    hash: finalNode.hash,
-    version: finalNode.version,
-    clientModifiedAt: finalNode.client_modified_at,
-    deviceId,
-    createdAt: t,
-  });
+  const cursor = hidden
+    ? 0
+    : await appendJournal({
+        userId: ownerId || "system",
+        nodeId,
+        action,
+        parentId: finalNode.parent_id,
+        name: finalNode.name,
+        type: "file",
+        size: finalNode.size,
+        hash: finalNode.hash,
+        version: finalNode.version,
+        clientModifiedAt: finalNode.client_modified_at,
+        deviceId,
+        createdAt: t,
+      });
 
   return { node: finalNode, cursor };
 }
 
 export async function trashNode(id, ownerId, deviceId, ifMatchVersion = null) {
-  const node = await getNode(id);
-  if (!node || node.id === "root") throw Object.assign(new Error("Node not found"), { status: 404 });
+  const node = await requireOwnedNode(id, ownerId, { includeDeleted: true });
   if (ifMatchVersion !== null && ifMatchVersion !== undefined && node.version !== Number(ifMatchVersion)) {
     throw Object.assign(new Error("Version conflict on delete"), {
       status: 409,
@@ -782,10 +1151,16 @@ export async function trashNode(id, ownerId, deviceId, ifMatchVersion = null) {
   }
 
   const t = now();
-  const ids = await subtreeIds(node.id);
+  const ids = await subtreeIds(node.id, ownerId);
+  const derivedIds = await getDerivedFileIds(ids);
+  const allTrashedIds = [...new Set([...ids, ...derivedIds])];
 
-  // Soft delete all nodes in subtree
-  await Node.updateMany({ id: { $in: ids } }, { $set: { deleted_at: t, updated_at: t } });
+  // Soft delete subtree + derived processed nodes (poster/video parts) and revoke their shares (H3)
+  await Node.updateMany({ id: { $in: allTrashedIds } }, { $set: { deleted_at: t, updated_at: t } });
+  await Share.updateMany(
+    { file_id: { $in: allTrashedIds }, revoked_at: null },
+    { $set: { revoked_at: t } }
+  );
 
   const fresh = await getNode(node.id);
   const cursor = await appendJournal({
@@ -806,16 +1181,15 @@ export async function trashNode(id, ownerId, deviceId, ifMatchVersion = null) {
 }
 
 export async function restoreNode(id, ownerId, deviceId) {
-  const node = await getNode(id);
-  if (!node || node.id === "root") throw Object.assign(new Error("Node not found"), { status: 404 });
+  const node = await requireOwnedNode(id, ownerId, { includeDeleted: true });
   if (!node.deleted_at) return { node, cursor: await getJournalHead(ownerId) };
 
   const t = now();
 
-  // If parent is trashed or missing, restore to root
+  // If parent is trashed, missing, or belongs to someone else, restore to root
   let parentId = node.parent_id;
   const parent = parentId ? await getNode(parentId) : null;
-  if (!parent || parent.deleted_at) {
+  if (!parent || parent.deleted_at || (parent.id !== "root" && parent.owner_id !== ownerId)) {
     parentId = "root";
   }
 
@@ -823,14 +1197,14 @@ export async function restoreNode(id, ownerId, deviceId) {
   const newVersion = (node.version || 1) + 1;
 
   await Node.updateOne(
-    { id: node.id },
+    { id: node.id, owner_id: ownerId },
     { $set: { parent_id: parentId, name: safeName, deleted_at: null, version: newVersion, updated_at: t } }
   );
 
   // Also restore descendants if it was a folder
   if (node.type === "folder") {
-    const ids = await subtreeIds(node.id);
-    await Node.updateMany({ id: { $in: ids } }, { $set: { deleted_at: null, updated_at: t } });
+    const ids = await subtreeIds(node.id, ownerId);
+    await Node.updateMany({ id: { $in: ids }, owner_id: ownerId }, { $set: { deleted_at: null, updated_at: t } });
   }
 
   const freshNode = await getNode(node.id);
@@ -853,8 +1227,7 @@ export async function restoreNode(id, ownerId, deviceId) {
 }
 
 export async function updateNode({ id, name, parentId, ownerId, deviceId, ifMatchVersion = null }) {
-  const node = await getNode(id);
-  if (!node || node.id === "root") throw Object.assign(new Error("Node not found"), { status: 404 });
+  const node = await requireOwnedNode(id, ownerId);
   if (ifMatchVersion !== null && ifMatchVersion !== undefined && node.version !== Number(ifMatchVersion)) {
     throw Object.assign(new Error("Version conflict on update"), {
       status: 409,
@@ -869,10 +1242,7 @@ export async function updateNode({ id, name, parentId, ownerId, deviceId, ifMatc
   let targetName = node.name;
 
   if (parentId !== undefined && parentId !== node.parent_id) {
-    const target = await getNode(parentId);
-    if (!target || target.type !== "folder" || target.deleted_at) {
-      throw Object.assign(new Error("Target folder not found"), { status: 404 });
-    }
+    const target = await requireOwnedNode(parentId, ownerId, { type: "folder", allowRoot: true });
     if (node.type === "folder" && (await isAncestor(node.id, target.id))) {
       throw Object.assign(new Error("Cannot move a folder into itself"), { status: 400 });
     }
@@ -913,7 +1283,8 @@ export async function updateNode({ id, name, parentId, ownerId, deviceId, ifMatc
   return { node: freshNode, cursor };
 }
 
-export async function getFileVersions(nodeId) {
+export async function getFileVersions(nodeId, ownerId) {
+  await requireOwnedNode(nodeId, ownerId, { includeDeleted: true });
   return FileVersion.find({ node_id: nodeId })
     .select("version blob_id size hash client_modified_at device_id created_at")
     .sort({ version: -1 })
@@ -922,8 +1293,9 @@ export async function getFileVersions(nodeId) {
 
 export async function getTrash(ownerId) {
   return Node.find({
-    $or: [{ owner_id: ownerId }, { owner_id: null }],
+    owner_id: ownerId,
     deleted_at: { $ne: null },
+    hidden: { $ne: true },
   })
     .select("id parent_id name type size mime hash version deleted_at updated_at")
     .sort({ deleted_at: -1 })
@@ -989,14 +1361,75 @@ export async function verifyAndConsumeSSETicket(ticket) {
    SHARE LINKS
    ========================================================================== */
 
-export async function createShare(fileId) {
-  const id = uid();
-  await new Share({ id, file_id: fileId, created_at: now() }).save();
+export async function createShare(fileId, { createdByKeyId = null, expiresInSec = null, expiresAt: fixedExpiry = null } = {}) {
+  const id = crypto.randomBytes(16).toString("base64url");
+  const t = now();
+  let expiresAt = fixedExpiry;
+  if (expiresInSec !== null && expiresInSec !== undefined) {
+    const sec = Number(expiresInSec);
+    if (!Number.isFinite(sec) || sec <= 0) {
+      throw Object.assign(new Error("expiresInSec must be a positive number"), { status: 400 });
+    }
+    expiresAt = t + Math.round(sec * 1000);
+  }
+  await new Share({
+    id,
+    file_id: fileId,
+    created_at: t,
+    expires_at: expiresAt,
+    revoked_at: null,
+    created_by_key_id: createdByKeyId,
+  }).save();
   return id;
 }
 
+/**
+ * When links to a file's segments/poster should expire: together with the last live API link to the
+ * original. null = never. If every API link was revoked or has run out, the answer is in the past.
+ */
+export async function derivedShareExpiry(sourceFileId) {
+  const shares = await Share.find({ file_id: sourceFileId, created_by_key_id: { $ne: null } }).lean();
+  if (shares.length === 0) return null;
+  const live = shares.filter((s) => !s.revoked_at);
+  if (live.length === 0) return now();
+  if (live.some((s) => !s.expires_at)) return null;
+  return Math.max(...live.map((s) => s.expires_at));
+}
+
+/** Re-apply the original's expiry to its existing segment/poster links. */
+export async function syncDerivedShares(sourceFileId) {
+  const derivedIds = await getDerivedFileIds([sourceFileId]);
+  if (derivedIds.length === 0) return;
+  await Share.updateMany(
+    { file_id: { $in: derivedIds }, revoked_at: null, created_by_key_id: { $ne: null } },
+    { $set: { expires_at: await derivedShareExpiry(sourceFileId) } }
+  );
+}
+
 export async function getShare(shareId) {
-  return Share.findOne({ id: shareId }).lean();
+  return Share.findOne({
+    id: shareId,
+    revoked_at: null,
+    $or: [{ expires_at: null }, { expires_at: { $gt: now() } }],
+  }).lean();
+}
+
+export async function revokeShare(shareId, ownerId) {
+  const share = await Share.findOne({ id: shareId, revoked_at: null }).lean();
+  if (!share) return { ok: false, status: 404 };
+  const node = await getNode(share.file_id);
+  if (node?.owner_id && node.owner_id !== ownerId) {
+    return { ok: false, status: 403 };
+  }
+  const derivedIds = await getDerivedFileIds([share.file_id]);
+  const revokedAt = now();
+  await Share.updateMany(
+    derivedIds.length > 0
+      ? { $or: [{ id: shareId }, { file_id: { $in: derivedIds }, revoked_at: null }] }
+      : { id: shareId },
+    { $set: { revoked_at: revokedAt } }
+  );
+  return { ok: true };
 }
 
 /* ==========================================================================
@@ -1005,11 +1438,12 @@ export async function getShare(shareId) {
 
 export async function generateDropCode() {
   for (let attempt = 0; attempt < 50; attempt++) {
-    const code = String(Math.floor(1000 + Math.random() * 9000));
+    const code = crypto.randomBytes(6).toString("base64url").replace(/[-_]/g, "").slice(0, 8);
+    if (code.length < 8) continue;
     const exists = await DropLink.findOne({ code: { $regex: new RegExp(`^${escapeRegex(code)}$`, "i") } });
     if (!exists) return code;
   }
-  return String(Math.floor(10000 + Math.random() * 90000));
+  return crypto.randomBytes(8).toString("hex").slice(0, 10);
 }
 
 async function populateDropLink(link) {

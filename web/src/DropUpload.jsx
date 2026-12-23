@@ -1,3 +1,4 @@
+import { uploadLabel } from "./upload.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, uploadFileToDrop } from "./api.js";
 import { useTheme } from "./theme.js";
@@ -74,15 +75,15 @@ export default function DropUpload({ code, onExit }) {
     for (const file of files) {
       const key = `${Date.now()}_${file.name}_${Math.random()}`;
       const handle = {};
-      setUploads((u) => [...u, { key, name: file.name, size: file.size, pct: 0, part: 0, parts: 1, status: "queued", handle }]);
+      setUploads((u) => [...u, { key, name: file.name, size: file.size, pct: 0, status: "queued", handle }]);
 
       queue.current = queue.current.then(async () => {
         if (handle.cancelled) return;
         setUploads((u) => u.map((x) => (x.key === key ? { ...x, status: "up" } : x)));
         try {
-          const node = await uploadFileToDrop(code, ticket, file, ({ loaded, total, part, parts }) => {
+          const node = await uploadFileToDrop(code, ticket, file, (p) => {
             setUploads((u) => u.map((x) => x.key === key
-              ? { ...x, pct: total ? (100 * loaded) / total : 100, part, parts } : x));
+              ? { ...x, ...p, pct: p.total ? (100 * p.loaded) / p.total : 100 } : x));
           }, handle);
 
           setUploads((u) => u.map((x) => (x.key === key ? { ...x, pct: 100, status: "done" } : x)));
@@ -296,10 +297,7 @@ export default function DropUpload({ code, onExit }) {
                             {u.name}
                           </div>
                           <div className="mono dim" style={{ fontSize: "0.8rem" }}>
-                            {u.status === "error" ? `Failed: ${u.err}`
-                              : u.status === "done" ? "Stored ✓"
-                              : u.parts > 1 ? `Part ${u.part}/${u.parts} · ${Math.round(u.pct)}%`
-                              : `${Math.round(u.pct)}%`}
+                            {uploadLabel(u)}
                           </div>
                         </div>
                         {u.status !== "done" && (

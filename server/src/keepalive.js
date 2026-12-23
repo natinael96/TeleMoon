@@ -128,6 +128,29 @@ export function getKeepAliveStatus() {
   };
 }
 
+export function validatePublicHttpUrl(rawUrl, label = "URL") {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    throw Object.assign(new Error(`Invalid ${label}`), { status: 400 });
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !["http:", "https:"].includes(parsed.protocol) ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.|::1$|::ffff:|fc|fd|fe80)/i.test(
+      host
+    )
+  ) {
+    throw Object.assign(new Error(`${label} must be a public web address`), { status: 400 });
+  }
+  return parsed.toString();
+}
+
 /**
  * Update keep-alive configuration at runtime.
  */
@@ -142,6 +165,7 @@ export function updateKeepAliveConfig({ url, enabled, intervalMin }) {
   if (typeof url === "string") {
     if (url.trim()) {
       const normalized = normalizePingUrl(url);
+      validatePublicHttpUrl(normalized, "Keep-alive URL");
       state.targetUrl = normalized;
       state.isCustomUrl = true;
       setSetting("public_url", normalized).catch(() => {});

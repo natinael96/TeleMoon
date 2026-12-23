@@ -1,8 +1,36 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
+import '../chunked_upload.dart';
+
+class SyncApiException implements Exception {
+  final int status;
+  final String message;
+  final String? code;
+  SyncApiException(this.status, this.message, [this.code]);
+
+  factory SyncApiException.from(http.Response res, String what) {
+    try {
+      final err = (jsonDecode(res.body) as Map)['error'];
+      if (err is Map) return SyncApiException(res.statusCode, '${err['message'] ?? what}', err['code']?.toString());
+      if (err != null) return SyncApiException(res.statusCode, '$err');
+    } catch (_) {}
+    return SyncApiException(res.statusCode, '$what failed (${res.statusCode})');
+  }
+
+  @override
+  String toString() => message;
+}
+
+Future<String> _hashFile(String path) async => (await sha256.bind(File(path).openRead()).first).toString();
+
+/// SHA-256 of a file. Larger files are read off the UI thread; for small ones starting that would cost more
+/// than the work itself.
+Future<String> hashFile(String path) async =>
+    await File(path).length() < 2 * 1024 * 1024 ? _hashFile(path) : compute(_hashFile, path);
 
 class SyncApiClient {
   final String baseUrl;
@@ -15,6 +43,8 @@ class SyncApiClient {
     required this.deviceId,
   });
 
+  static const _timeout = Duration(seconds: 30);
+
   Map<String, String> get _headers => {
         'Content-Type': 'application/json',
         'Authorization': 'Bearer $token',
@@ -22,24 +52,24 @@ class SyncApiClient {
 
   Future<Map<String, dynamic>> fetchDelta({required int cursor, int limit = 100}) async {
     final uri = Uri.parse('$baseUrl/sync/delta?cursor=$cursor&limit=$limit');
-    final res = await http.get(uri, headers: _headers);
+    final res = await http.get(uri, headers: _headers).timeout(_timeout);
     if (res.statusCode == 410) {
       throw const ResyncRequiredException();
     }
     if (res.statusCode >= 200 && res.statusCode < 300) {
       return jsonDecode(res.body) as Map<String, dynamic>;
     }
-    throw Exception('fetchDelta failed [${res.statusCode}]: ${res.body}');
+    throw SyncApiException.from(res, 'Reading changes');
   }
 
   Future<Map<String, dynamic>> fetchSnapshot({String? after, int limit = 200}) async {
     final query = after != null ? '?after=$after&limit=$limit' : '?limit=$limit';
     final uri = Uri.parse('$baseUrl/sync/snapshot$query');
-    final res = await http.get(uri, headers: _headers);
+    final res = await http.get(uri, headers: _headers).timeout(_timeout);
     if (res.statusCode >= 200 && res.statusCode < 300) {
       return jsonDecode(res.body) as Map<String, dynamic>;
     }
-    throw Exception('fetchSnapshot failed [${res.statusCode}]: ${res.body}');
+    throw SyncApiException.from(res, 'Reading the drive');
   }
 
   Future<Map<String, dynamic>> createFolder({
@@ -51,11 +81,11 @@ class SyncApiClient {
       uri,
       headers: _headers,
       body: jsonEncode({'parentId': parentId, 'name': name}),
-    );
+    ).timeout(_timeout);
     if (res.statusCode >= 200 && res.statusCode < 300) {
       return jsonDecode(res.body) as Map<String, dynamic>;
     }
-    throw Exception('createFolder failed [${res.statusCode}]: ${res.body}');
+    throw SyncApiException.from(res, 'Creating the folder');
   }
 
   Future<void> deleteNode({
@@ -67,12 +97,12 @@ class SyncApiClient {
       ..._headers,
       if (version != null) 'If-Match': version.toString(),
     };
-    final res = await http.delete(uri, headers: headers);
+    final res = await http.delete(uri, headers: headers).timeout(_timeout);
     if (res.statusCode >= 200 && res.statusCode < 300) {
       return;
     }
     if (res.statusCode == 404) return; // Already gone
-    throw Exception('deleteNode failed [${res.statusCode}]: ${res.body}');
+    throw SyncApiException.from(res, 'Deleting');
   }
 
   Future<Map<String, dynamic>> moveOrRenameNode({
@@ -90,13 +120,14 @@ class SyncApiClient {
     if (name != null) body['name'] = name;
     if (parentId != null) body['parentId'] = parentId;
 
-    final res = await http.patch(uri, headers: headers, body: jsonEncode(body));
+    final res = await http.patch(uri, headers: headers, body: jsonEncode(body)).timeout(_timeout);
     if (res.statusCode >= 200 && res.statusCode < 300) {
       return jsonDecode(res.body) as Map<String, dynamic>;
     }
-    throw Exception('moveOrRenameNode failed [${res.statusCode}]: ${res.body}');
+    throw SyncApiException.from(res, 'Moving');
   }
 
+  /// Uploads [file], continuing an earlier attempt at the same content if there was one.
   Future<Map<String, dynamic>> uploadFile({
     required File file,
     required String name,
@@ -104,140 +135,72 @@ class SyncApiClient {
     String? hash,
     int? baseVersion,
     String? replaceNodeId,
-    Function(int bytesSent, int totalBytes)? onProgress,
+    void Function(int bytesSent, int totalBytes)? onProgress,
+    bool Function()? isCancelled,
   }) async {
-    final length = await file.length();
-    final clientModifiedAt = (await file.lastModified()).millisecondsSinceEpoch;
-
-    // Step 1: Prepare upload
-    final prepUri = Uri.parse('$baseUrl/uploads');
-    final prepRes = await http.post(
-      prepUri,
-      headers: _headers,
-      body: jsonEncode({
+    final declared = hash ?? await hashFile(file.path);
+    return resumableUpload(
+      collectionUrl: '$baseUrl/uploads',
+      headers: () => {'Authorization': 'Bearer $token'},
+      file: file,
+      resumeKey: '$baseUrl|$parentId|$name|$replaceNodeId|$baseVersion|$declared',
+      body: {
         'name': name,
-        'size': length,
         'parentId': parentId,
-        'hash': hash,
-        'clientModifiedAt': clientModifiedAt,
+        'hash': declared,
+        'clientModifiedAt': (await file.lastModified()).millisecondsSinceEpoch,
         'deviceId': deviceId,
         'replaceNodeId': replaceNodeId,
         'baseVersion': baseVersion,
-        'onNameConflict': 'fail',
-      }),
+      },
+      onProgress: onProgress,
+      isCancelled: isCancelled,
     );
-
-    if (prepRes.statusCode != 200) {
-      throw Exception('upload prepare failed [${prepRes.statusCode}]: ${prepRes.body}');
-    }
-
-    final prepData = jsonDecode(prepRes.body) as Map<String, dynamic>;
-    if (prepData['dedup'] == true) {
-      return prepData['node'] as Map<String, dynamic>;
-    }
-
-    final uploadId = (prepData['id'] ?? prepData['uploadId']) as String;
-    final chunkSize = prepData['chunkSize'] as int;
-
-    // Step 2: Upload parts
-    final raf = await file.open(mode: FileMode.read);
-    int sent = 0;
-    int partIdx = 0;
-
-    try {
-      while (sent < length || (length == 0 && partIdx == 0)) {
-        final remaining = length - sent;
-        final currentChunk = remaining > chunkSize ? chunkSize : remaining;
-        final bytes = await raf.read(currentChunk);
-
-        final partHash = sha256.convert(bytes).toString();
-        final partUri = Uri.parse('$baseUrl/uploads/$uploadId/parts/$partIdx');
-
-        final partRes = await http.put(
-          partUri,
-          headers: {
-            'Authorization': 'Bearer $token',
-            'Content-Type': 'application/octet-stream',
-            'X-Part-SHA256': partHash,
-          },
-          body: bytes,
-        );
-
-        if (partRes.statusCode < 200 || partRes.statusCode >= 300) {
-          throw Exception('Upload part $partIdx failed [${partRes.statusCode}]: ${partRes.body}');
-        }
-
-        sent += bytes.length;
-        onProgress?.call(sent, length);
-        partIdx++;
-
-        if (length == 0) break; // empty file
-      }
-    } finally {
-      await raf.close();
-    }
-
-    // Step 3: Complete upload
-    final compUri = Uri.parse('$baseUrl/uploads/$uploadId/complete');
-    final compRes = await http.post(compUri, headers: _headers);
-    if (compRes.statusCode >= 200 && compRes.statusCode < 300) {
-      return jsonDecode(compRes.body) as Map<String, dynamic>;
-    }
-    throw Exception('Upload complete failed [${compRes.statusCode}]: ${compRes.body}');
   }
 
-  Future<void> downloadFile({
+  /// Downloads into [tempDir] and checks the content. Returns the finished temporary file and its hash;
+  /// the caller moves it into place.
+  Future<({File file, String hash})> downloadToTemp({
     required String nodeId,
-    required String destinationPath,
+    required Directory tempDir,
     String? expectedHash,
-    Function(int bytesRead, int totalBytes)? onProgress,
+    int? expectedSize,
+    bool Function()? isCancelled,
   }) async {
-    final destFile = File(destinationPath);
-    final tempDir = Directory(p.join(destFile.parent.path, '.telemoon-tmp'));
-    if (!await tempDir.exists()) {
-      await tempDir.create(recursive: true);
-    }
-
-    final tempFile = File(p.join(tempDir.path, '${p.basename(destinationPath)}_${DateTime.now().millisecondsSinceEpoch}.tmp'));
-
-    final uri = Uri.parse('$baseUrl/files/$nodeId/content');
-    final request = http.Request('GET', uri);
-    request.headers.addAll(_headers);
-
-    final response = await request.send();
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('Download failed [${response.statusCode}]');
-    }
-
-    final sink = tempFile.openWrite();
-    int received = 0;
-    final total = response.contentLength ?? 0;
-
+    await tempDir.create(recursive: true);
+    final temp = File(p.join(tempDir.path, '${nodeId}_${DateTime.now().microsecondsSinceEpoch}.tmp'));
+    final client = http.Client();
     try {
-      await for (final chunk in response.stream) {
-        sink.add(chunk);
-        received += chunk.length;
-        onProgress?.call(received, total);
+      final request = http.Request('GET', Uri.parse('$baseUrl/files/$nodeId/content'))..headers.addAll(_headers);
+      final response = await client.send(request).timeout(_timeout);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw SyncApiException.from(await http.Response.fromStream(response), 'Download');
       }
-      await sink.flush();
+      final sink = temp.openWrite();
+      try {
+        // addStream waits for the disk, so a fast network cannot fill the memory.
+        await sink.addStream(response.stream.timeout(const Duration(minutes: 2)).map((c) {
+          if (isCancelled?.call() ?? false) throw const UploadCancelled();
+          return c;
+        }));
+      } finally {
+        await sink.close();
+      }
+      final size = await temp.length();
+      if (expectedSize != null && size != expectedSize) {
+        throw SyncApiException(0, 'The download stopped early ($size of $expectedSize bytes)');
+      }
+      final hash = await hashFile(temp.path);
+      if (expectedHash != null && hash != expectedHash.toLowerCase()) {
+        throw SyncApiException(0, 'The downloaded file does not match the stored one');
+      }
+      return (file: temp, hash: hash);
+    } catch (_) {
+      if (await temp.exists()) await temp.delete();
+      rethrow;
     } finally {
-      await sink.close();
+      client.close();
     }
-
-    // Verify SHA-256 if expected
-    if (expectedHash != null) {
-      final digest = await sha256.bind(tempFile.openRead()).first;
-      if (digest.toString().toLowerCase() != expectedHash.toLowerCase()) {
-        await tempFile.delete();
-        throw Exception('Download SHA-256 hash mismatch! expected: $expectedHash got: $digest');
-      }
-    }
-
-    // Atomic move to destination
-    if (await destFile.exists()) {
-      await destFile.delete();
-    }
-    await tempFile.rename(destinationPath);
   }
 }
 

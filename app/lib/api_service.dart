@@ -5,6 +5,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'chunked_upload.dart';
+import 'sync/sync_api.dart' show hashFile;
 
 class ApiException implements Exception {
   final String message;
@@ -22,6 +24,9 @@ class ApiService {
   String? _customBaseUrl;
   String? _token;
   Map<String, dynamic>? _user;
+
+  /// Called after a session ended because the server no longer accepts it.
+  VoidCallback? onSessionExpired;
 
   static const String productionBaseUrl = 'https://telemoon.ethiodeploy.com/api';
 
@@ -61,19 +66,27 @@ class ApiService {
   }
 
   Future<void> setBaseUrl(String url) async {
-    var formatted = url.trim();
-    if (formatted.endsWith('/')) {
-      formatted = formatted.substring(0, formatted.length - 1);
+    var formatted = url.trim().replaceFirst(RegExp(r'/+$'), '');
+    if (!formatted.contains('://')) {
+      final local = RegExp(r'^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)').hasMatch(formatted);
+      formatted = '${local ? 'http' : 'https'}://$formatted';
     }
     if (!formatted.endsWith('/api') && !formatted.contains('/api/')) {
       formatted = '$formatted/api';
     }
+    await _forgetSessionUnless(formatted);
     _customBaseUrl = formatted;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('server_base_url', formatted);
   }
 
+  /// A session belongs to one server and must not be sent to another.
+  Future<void> _forgetSessionUnless(String nextBaseUrl) async {
+    if (isAuthenticated && Uri.parse(nextBaseUrl).authority != Uri.parse(baseUrl).authority) await clearToken();
+  }
+
   Future<void> resetBaseUrl() async {
+    await _forgetSessionUnless(defaultBaseUrl);
     _customBaseUrl = null;
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('server_base_url');
@@ -103,6 +116,17 @@ class ApiService {
     await prefs.remove('auth_user');
   }
 
+  /// Ends the session when [res] says the server refuses it (expired, or signed out everywhere).
+  Future<void> _checkSession(http.Response res, String? sentToken) async {
+    if (res.statusCode == 401 && sentToken != null && sentToken == _token) await sessionExpired();
+  }
+
+  Future<void> sessionExpired() async {
+    if (_token == null) return;
+    await clearToken();
+    onSessionExpired?.call();
+  }
+
   bool get isAuthenticated => _token != null;
   String? get token => _token;
   Map<String, dynamic>? get currentUser => _user;
@@ -115,26 +139,48 @@ class ApiService {
         if (_token != null) 'Authorization': 'Bearer $_token',
       };
 
-  Future<Map<String, dynamic>> login(String rawHandle, String password) async {
+  Future<Map<String, dynamic>> login(String rawHandle, String password) => _enter('/auth/login', rawHandle, password);
+
+  /// Creates an account and signs in to it.
+  Future<Map<String, dynamic>> signUp(String rawHandle, String password, {String? inviteCode}) =>
+      _enter('/auth/signup', rawHandle, password, inviteCode: inviteCode);
+
+  /// Whether this server takes new people: "open", "invite" or "closed". Older servers do not say.
+  Future<String> signupMode() async {
+    try {
+      final res = await http.get(Uri.parse('$baseUrl/public-status')).timeout(const Duration(seconds: 10));
+      return (jsonDecode(res.body) as Map)['signup'] as String? ?? 'open';
+    } catch (_) {
+      return 'open'; // the server still decides
+    }
+  }
+
+  Future<Map<String, dynamic>> startTelegramLink() => _call('POST', '/tg/link', {});
+  Future<Map<String, dynamic>> telegramLink() => _call('GET', '/tg/link');
+
+  Future<Map<String, dynamic>> _enter(String path, String rawHandle, String password, {String? inviteCode}) async {
     final cleanHandle = rawHandle.trim().replaceFirst(RegExp(r'^@'), '').toLowerCase();
-    final endpoint = '$baseUrl/auth/enter';
+    final endpoint = '$baseUrl$path';
     try {
       final res = await http
           .post(
             Uri.parse(endpoint),
-            headers: _headers,
-            body: jsonEncode({'handle': cleanHandle, 'password': password}),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'handle': cleanHandle,
+              'password': password,
+              if (inviteCode != null && inviteCode.trim().isNotEmpty) 'inviteCode': inviteCode.trim(),
+            }),
           )
           .timeout(const Duration(seconds: 15));
 
       if (res.statusCode >= 200 && res.statusCode < 300) {
-        final data = jsonDecode(res.body);
-        if (data['token'] != null) {
-          await setToken(data['token']);
+        final data = _decodeMap(res);
+        if (data['token'] is! String || data['user'] is! Map) {
+          throw ApiException('That address did not answer like a TeleMoon server.');
         }
-        if (data['user'] != null && data['user'] is Map) {
-          await setUser(Map<String, dynamic>.from(data['user']));
-        }
+        await setToken(data['token'] as String);
+        await setUser(Map<String, dynamic>.from(data['user'] as Map));
         return data;
       }
       throw ApiException(_extractError(res, endpoint));
@@ -147,12 +193,15 @@ class ApiService {
 
   Future<Map<String, dynamic>?> fetchMe() async {
     if (!isAuthenticated) return null;
+    final sentToken = _token;
     final endpoint = '$baseUrl/auth/me';
     try {
       final res = await http
           .get(Uri.parse(endpoint), headers: _headers)
           .timeout(const Duration(seconds: 10));
 
+      if (sentToken != _token) return _user; // someone else signed in meanwhile
+      await _checkSession(res, sentToken);
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final data = jsonDecode(res.body);
         if (data['user'] != null && data['user'] is Map) {
@@ -465,20 +514,25 @@ class ApiService {
     required String code,
     required String ticket,
     required File file,
+    String? name,
     void Function(int sent, int total)? onProgress,
   }) async {
-    final bytes = await file.readAsBytes();
-    final name = file.uri.pathSegments.isNotEmpty
-        ? file.uri.pathSegments.last
-        : file.path.split(Platform.pathSeparator).last;
-    return uploadBytesToDrop(
-      code: code,
-      ticket: ticket,
-      name: name,
-      bytes: bytes,
-      clientModifiedAt: file.lastModifiedSync().millisecondsSinceEpoch,
-      onProgress: onProgress,
-    );
+    final fullHash = await hashFile(file.path);
+    final raf = await file.open(mode: FileMode.read);
+    try {
+      return await _uploadToDrop(
+        code: code,
+        ticket: ticket,
+        name: name ?? file.path.split(Platform.pathSeparator).last,
+        totalSize: await raf.length(),
+        fullHash: fullHash,
+        read: ChunkedUploader.fileReader(raf),
+        clientModifiedAt: file.lastModifiedSync().millisecondsSinceEpoch,
+        onProgress: onProgress,
+      );
+    } finally {
+      await raf.close();
+    }
   }
 
   /// Uploads in-memory bytes to an active Upload Key destination.
@@ -491,10 +545,31 @@ class ApiService {
     int? clientModifiedAt,
     void Function(int sent, int total)? onProgress,
   }) async {
-    final clean = cleanDropCode(code);
-    final encodedCode = Uri.encodeComponent(clean);
-    final totalSize = bytes.length;
-    final fullHash = sha256.convert(bytes).toString();
+    return _uploadToDrop(
+      code: code,
+      ticket: ticket,
+      name: name,
+      totalSize: bytes.length,
+      fullHash: sha256.convert(bytes).toString(),
+      read: (start, end) async => bytes.sublist(start, end),
+      mime: mime,
+      clientModifiedAt: clientModifiedAt,
+      onProgress: onProgress,
+    );
+  }
+
+  Future<Map<String, dynamic>> _uploadToDrop({
+    required String code,
+    required String ticket,
+    required String name,
+    required int totalSize,
+    required String fullHash,
+    required Future<List<int>> Function(int start, int end) read,
+    String? mime,
+    int? clientModifiedAt,
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    final encodedCode = Uri.encodeComponent(cleanDropCode(code));
 
     final initEndpoint = '$baseUrl/drop/$encodedCode/uploads';
     final dropHeaders = {
@@ -530,49 +605,24 @@ class ApiService {
 
       final uploadId = initData['id'] as String;
       final chunkSize = (initData['chunkSize'] as int?) ?? (1024 * 1024 * 1024);
-      final totalParts = totalSize == 0 ? 1 : (totalSize / chunkSize).ceil();
-      int sentBytes = 0;
-
-      for (int idx = 0; idx < totalParts; idx++) {
-        final start = idx * chunkSize;
-        final end = (start + chunkSize > totalSize) ? totalSize : start + chunkSize;
-        final slice = totalSize == 0 ? const <int>[] : bytes.sublist(start, end);
-        final partHash = sha256.convert(slice).toString();
-        final partEndpoint =
-            '$baseUrl/drop/$encodedCode/uploads/${Uri.encodeComponent(uploadId)}/parts/$idx';
-
-        final partRes = await http
-            .put(
-              Uri.parse(partEndpoint),
-              headers: {
-                'Content-Type': 'application/octet-stream',
-                'X-Drop-Ticket': ticket,
-                'X-Part-SHA256': partHash,
-              },
-              body: slice,
-            )
-            .timeout(const Duration(minutes: 5));
-
-        if (partRes.statusCode < 200 || partRes.statusCode >= 300) {
-          throw ApiException(_extractError(partRes, partEndpoint));
-        }
-
-        sentBytes += slice.length;
-        onProgress?.call(sentBytes, totalSize);
+      var currentTicket = ticket;
+      final client = http.Client();
+      try {
+        return await ChunkedUploader(
+          uploadUrl: '$baseUrl/drop/$encodedCode/uploads/${Uri.encodeComponent(uploadId)}',
+          headers: () => {'X-Drop-Ticket': currentTicket},
+          length: totalSize,
+          partSize: chunkSize,
+          read: read,
+          client: client,
+          onReply: (r) => currentTicket = (r['ticket'] as String?) ?? currentTicket,
+          onProgress: onProgress,
+        ).run();
+      } on ChunkedUploadException catch (e) {
+        throw ApiException(e.message);
+      } finally {
+        client.close();
       }
-
-      final compEndpoint =
-          '$baseUrl/drop/$encodedCode/uploads/${Uri.encodeComponent(uploadId)}/complete';
-      final compRes = await http
-          .post(Uri.parse(compEndpoint), headers: dropHeaders)
-          .timeout(const Duration(seconds: 30));
-
-      if (compRes.statusCode < 200 || compRes.statusCode >= 300) {
-        throw ApiException(_extractError(compRes, compEndpoint));
-      }
-
-      final compData = Map<String, dynamic>.from(jsonDecode(compRes.body) as Map);
-      return Map<String, dynamic>.from(compData['node'] as Map);
     } on ApiException {
       rethrow;
     } catch (e) {
@@ -580,24 +630,96 @@ class ApiService {
     }
   }
 
-  Future<Map<String, dynamic>> getChildren(String folderId) async {
-    final endpoint = '$baseUrl/nodes/$folderId/children';
+  /// One JSON request with the session. Ends the session if the server refuses it.
+  Future<Map<String, dynamic>> _call(String method, String path, [Map<String, dynamic>? body]) async {
+    final endpoint = '$baseUrl$path';
+    final sentToken = _token;
     try {
-      final res = await http
-          .get(
-            Uri.parse(endpoint),
-            headers: _headers,
-          )
-          .timeout(const Duration(seconds: 15));
-
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        return jsonDecode(res.body);
+      final req = http.Request(method, Uri.parse(endpoint))..headers.addAll(_headers);
+      if (body != null) req.body = jsonEncode(body);
+      final client = http.Client();
+      try {
+        final res = await client.send(req).then(http.Response.fromStream).timeout(const Duration(seconds: 15));
+        if (res.statusCode >= 200 && res.statusCode < 300) return _decodeMap(res);
+        await _checkSession(res, sentToken);
+        throw ApiException(res.statusCode == 401 ? 'Please sign in again.' : _extractError(res, endpoint));
+      } finally {
+        client.close();
       }
-      throw ApiException(_extractError(res, endpoint));
     } on ApiException {
       rethrow;
     } catch (e) {
       throw ApiException(_formatNetworkError(e, endpoint));
+    }
+  }
+
+  Future<Map<String, dynamic>> getChildren(String folderId) =>
+      _call('GET', '/nodes/${Uri.encodeComponent(folderId)}/children');
+
+  Future<Map<String, dynamic>> createFolder(String parentId, String name) =>
+      _call('POST', '/folders', {'parentId': parentId, 'name': name});
+
+  /// Playable parts of a video too large for one Telegram message.
+  Future<Map<String, dynamic>> getSegments(String fileId) =>
+      _call('GET', '/files/${Uri.encodeComponent(fileId)}/segments');
+
+  Future<Map<String, dynamic>> splitVideo(String fileId) =>
+      _call('POST', '/files/${Uri.encodeComponent(fileId)}/segments', {});
+
+  /// A link that opens or downloads a file outside the app. It carries a token that works for 15 minutes.
+  Future<Uri> contentLink(String fileId, {bool download = false}) async {
+    final media = (await _call('GET', '/auth/media-token'))['mediaToken'] as String;
+    return Uri.parse('$baseUrl/files/${Uri.encodeComponent(fileId)}/content')
+        .replace(queryParameters: {if (download) 'dl': '1', 't': media});
+  }
+
+  /// Uploads [file] into a drive folder. An interrupted upload of the same file continues where it stopped.
+  Future<Map<String, dynamic>> uploadFile({
+    required File file,
+    required String folderId,
+    String? name,
+    void Function(int sent, int total)? onProgress,
+    void Function(int saved)? onSaved,
+    bool Function()? isCancelled,
+  }) async {
+    final endpoint = '$baseUrl/uploads';
+    final fileName = name ?? file.path.split(Platform.pathSeparator).last;
+    try {
+      // The hash lets the server skip a file it already has. It only knows that for files that fit in one
+      // Telegram message, and reading a long video twice delays its start by minutes.
+      final stat = await file.stat();
+      final hash = stat.size > 1 << 30 ? null : await hashFile(file.path);
+      if (isCancelled?.call() ?? false) throw const UploadCancelled();
+      return await resumableUpload(
+        collectionUrl: endpoint,
+        headers: () => {'Authorization': 'Bearer $_token'},
+        file: file,
+        resumeKey: '$endpoint|$handle|$folderId|$fileName|${hash ?? '${stat.size}|${stat.modified.millisecondsSinceEpoch}'}',
+        body: {
+          'name': fileName,
+          'parentId': folderId,
+          'hash': hash,
+          'clientModifiedAt': stat.modified.millisecondsSinceEpoch,
+        },
+        onProgress: onProgress,
+        onSaved: onSaved,
+        isCancelled: isCancelled,
+      );
+    } on UploadCancelled {
+      rethrow;
+    } on ChunkedUploadException catch (e) {
+      if (e.statusCode == 401) await sessionExpired();
+      throw ApiException(e.message);
+    } catch (e) {
+      throw ApiException(_formatNetworkError(e, endpoint));
+    }
+  }
+
+  static Map<String, dynamic> _decodeMap(http.Response res) {
+    try {
+      return Map<String, dynamic>.from(jsonDecode(res.body) as Map);
+    } catch (_) {
+      throw ApiException('That address did not answer like a TeleMoon server.');
     }
   }
 
@@ -630,14 +752,14 @@ class ApiService {
   String _formatNetworkError(Object error, String endpoint) {
     final errStr = error.toString().replaceFirst('Exception: ', '');
     debugPrint('[ApiService] Network error at $endpoint: $errStr');
+    if (errStr.contains('Failed host lookup') || errStr.contains('No address associated with hostname')) {
+      return 'Cannot find that server. Please check your internet connection and the server address.';
+    }
     if (errStr.contains('Connection refused') || errStr.contains('SocketException')) {
       return 'Cannot reach TeleMoon backend. Is the server running?';
     }
-    if (errStr.contains('Failed host lookup') || errStr.contains('No address associated with hostname')) {
-      return 'Cannot resolve server host. Please check your network connection.';
-    }
     if (errStr.contains('TimeoutException') || errStr.contains('timed out')) {
-      return 'Connection timed out after 15s.';
+      return 'The server took too long to answer. Please try again.';
     }
     return errStr;
   }

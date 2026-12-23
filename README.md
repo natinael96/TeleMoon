@@ -1,6 +1,6 @@
 # 🌙 TeleMoon
 
-A Google-Drive-style web app whose storage backend is a **private Telegram channel**. Files of any size are split into ≤1.5 GB parts, each stored as one channel message; TeleMoon keeps the folder tree, reassembles parts on download (with HTTP Range support, so video seeking works), and auto-indexes files your friends drop directly into the channel.
+A Google-Drive-style web app whose storage backend is a **private Telegram channel**. Files of any size are split into pieces that fit Telegram (1.5 GB by default), each stored as one channel message; large videos also get parts that play in Telegram itself; TeleMoon keeps the folder tree, reassembles parts on download (with HTTP Range support, so video seeking works), and auto-indexes files your friends drop directly into the channel.
 
 Talks **MTProto** (GramJS) — not the Bot HTTP API, which caps transfers at 20/50 MB.
 
@@ -24,16 +24,16 @@ npm run build     # builds web/dist — the server serves it itself
 npm start         # single service on :8080
 ```
 
-Deploy on any always-on Node host (VPS, Railway, Fly, a Pi at home). Needs: persistent `DATA_DIR` (SQLite = the index of your entire drive — **back it up**), and free disk ≥ `CHUNK_MB` in `DATA_DIR/tmp` for in-flight parts. Put a reverse proxy (Caddy/nginx) in front for TLS; disable any proxy request-body limit for `/api/uploads/*` (`client_max_body_size 0;`).
+Deploy on any always-on Node host (VPS, Railway, Fly, a Pi at home). Needs: a **MongoDB** database (`MONGODB_URI` — **back it up**), and free disk of about 3 × `CHUNK_MB` in `TMP_DIR` for each running upload (splitting a large video needs 2.5 × its size). Put a reverse proxy (Caddy/nginx) in front for TLS; allow request bodies of at least 16 MB (`client_max_body_size 20m;`; the API's one-request upload needs 90 MB).
 
 ## Bigger parts (4 GB)
 
-Telegram Premium accounts can send 4 GB per message. Run `npm run login`, paste the printed `TG_SESSION` into `.env`, clear `TG_BOT_TOKEN`, and raise `CHUNK_MB` (≤ 3900). The session must be an admin of the channel.
+Telegram Premium accounts can send 4 GB per message. Run `npm run login`, paste the printed `TG_SESSION` into `.env`, and clear `TG_BOT_TOKEN`. TeleMoon detects Premium at startup. If `CHUNK_MB` or `PART_MAX_BYTES` is set, remove it or raise it (3900 / 4089446400). The session must be an admin of the channel.
 
 ## Honest limitations
 
-- "Unlimited" is Telegram's current policy, not a contract. Personal-scale use has been fine for years; industrial abuse gets accounts flagged. **Keep a second copy of anything you can't lose** — and losing `data/telemoon.db` loses the map of which messages form which files (the bytes stay in Telegram, but reassembly becomes manual).
+- "Unlimited" is Telegram's current policy, not a contract. Personal-scale use has been fine for years; industrial abuse gets accounts flagged. **Keep a second copy of anything you can't lose** — and losing your MongoDB database loses the map of which messages form which files (the bytes stay in Telegram, but reassembly becomes manual).
 - Throughput is Telegram-DC bound: typically 5–20 MB/s per transfer.
-- Deleting in TeleMoon deletes the channel messages too (permanent, no trash yet).
+- Deleting files moves them to Trash and soft-deletes them; permanent purging via Blob GC or `/api/v1/files/:id` removes Telegram channel messages too.
 
-Architecture, API surface, invariants, and roadmap: see [CLAUDE.md](CLAUDE.md).
+Architecture, API surface, invariants, and roadmap: see [CLAUDE.md](CLAUDE.md). Uploading from your own code: [docs/UPLOADS.md](docs/UPLOADS.md), with the full reference in [docs/API_V1.md](docs/API_V1.md).
