@@ -11,6 +11,25 @@ class UploadItem {
   final String folderId;
   UploadState state = UploadState.waiting;
   double progress = 0;
+  int? sent; // null until the first byte is about to go out
+  int total = 0;
+  double speed = 0; // bytes per second
+
+  /// Bytes in Telegram, while the server is catching up; null while we are sending.
+  int? saved;
+  final _samples = <(DateTime, int)>[];
+
+  void _measure(int bytes) {
+    final t = DateTime.now();
+    _samples.add((t, bytes));
+    while (_samples.length > 2 && t.difference(_samples.first.$1) > const Duration(seconds: 20)) {
+      _samples.removeAt(0);
+    }
+    final (since, before) = _samples.first;
+    final ms = t.difference(since).inMilliseconds;
+    speed = ms < 1000 || bytes < before ? 0 : (bytes - before) * 1000 / ms;
+  }
+
   String? error;
   bool cancelled = false;
   UploadItem(this.file, this.name, this.folderId);
@@ -71,8 +90,13 @@ class UploadQueue extends ChangeNotifier {
   }
 
   Future<void> _send(UploadItem item) async {
-    item.state = UploadState.sending;
+    item
+      ..state = UploadState.sending
+      ..sent = null
+      ..saved = null
+      .._samples.clear();
     notifyListeners();
+    var told = DateTime(0);
     try {
       await ApiService().uploadFile(
         file: item.file,
@@ -80,9 +104,25 @@ class UploadQueue extends ChangeNotifier {
         folderId: item.folderId,
         isCancelled: () => item.cancelled,
         onProgress: (sent, total) {
-          item.progress = total == 0 ? 1 : sent / total;
+          final now = DateTime.now();
+          if (sent < total && now.difference(told) < const Duration(milliseconds: 250)) return;
+          told = now;
+          if (item.saved != null) item._samples.clear(); // do not count the pause as slowness
+          item
+            ..progress = total == 0 ? 1 : sent / total
+            ..sent = sent
+            ..total = total
+            ..saved = null
+            .._measure(sent);
           // Everything is sent; the server is still handing it to Telegram.
           if (sent >= total) item.state = UploadState.saving;
+          notifyListeners();
+        },
+        onSaved: (saved) {
+          if (item.saved == null) item._samples.clear();
+          item
+            ..saved = saved
+            .._measure(saved);
           notifyListeners();
         },
       );

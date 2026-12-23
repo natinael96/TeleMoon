@@ -719,8 +719,8 @@ function assertReady() {
   if (!tg.ready || !tg.channel) throw err(tg.error || "Telegram storage not connected", 503);
 }
 
-/** Upload a file from disk into the channel. Returns the message id. */
-export async function sendDocument(filePath, fileName, caption, peer = null) {
+/** Upload a file from disk into the channel. `onProgress` gets 0..1. Returns the message id. */
+export async function sendDocument(filePath, fileName, caption, peer = null, { onProgress } = {}) {
   let target;
   if (peer) {
     assertClient();
@@ -733,6 +733,8 @@ export async function sendDocument(filePath, fileName, caption, peer = null) {
     file: filePath,
     caption,
     forceDocument: true,
+    workers: cfg.tgUploadWorkers,
+    ...(onProgress ? { progressCallback: onProgress } : {}),
     attributes: [new Api.DocumentAttributeFilename({ fileName })],
   });
   return msg.id;
@@ -768,6 +770,7 @@ export async function sendStreamableVideo(
     caption,
     forceDocument: false,
     supportsStreaming: true,
+    workers: cfg.tgUploadWorkers,
     ...(thumb ? { thumb } : {}),
     attributes: attrs,
   });

@@ -1,5 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:math' as math;
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -31,6 +35,7 @@ Future<Map<String, dynamic>> resumableUpload({
   required Map<String, dynamic> body,
   void Function(Map<String, dynamic> reply)? onReply,
   void Function(int sent, int total)? onProgress,
+  void Function(int saved)? onSaved,
   bool Function()? isCancelled,
   http.Client? client,
 }) async {
@@ -57,6 +62,7 @@ Future<Map<String, dynamic>> resumableUpload({
           missing: missing,
           onReply: onReply,
           onProgress: onProgress,
+          onSaved: onSaved,
           isCancelled: isCancelled,
         );
 
@@ -116,9 +122,9 @@ Future<Map<String, dynamic>> resumableUpload({
   }
 }
 
-/// Sends an upload's parts one at a time and waits until the server has stored the file.
+/// Sends an upload's parts, a few at a time, and waits until the server has stored the file.
 ///
-/// Only one part is in memory at once. Parts are retried on their own, and the client pauses when
+/// Only [maxParallel] parts are in memory at once. Parts are retried on their own, and the client pauses when
 /// the server says Telegram is still catching up.
 class ChunkedUploader {
   /// The created upload, e.g. `https://host/api/uploads/<id>`.
@@ -131,6 +137,9 @@ class ChunkedUploader {
   /// Sees every reply, so drop links can pick up renewed tickets.
   final void Function(Map<String, dynamic> reply)? onReply;
   final void Function(int sent, int total)? onProgress;
+
+  /// Bytes already in Telegram, told while this side has to wait for it.
+  final void Function(int saved)? onSaved;
   final http.Client client;
   final Duration pollInterval;
 
@@ -140,6 +149,16 @@ class ChunkedUploader {
   bool alreadyFinalizing = false;
 
   static const _maxTries = 5;
+  static const maxParallel = 3;
+
+  /// A part this quick leaves room for one more at the same time; a slow one means they only
+  /// take bandwidth from each other.
+  static const _fast = Duration(seconds: 20);
+  static const _slow = Duration(seconds: 60);
+
+  /// Give up on a request after this long without any movement.
+  static const _stall = Duration(minutes: 5);
+  int _parallel = 2;
   static const _finalStatuses = {400, 401, 403, 404, 409, 413};
 
   ChunkedUploader({
@@ -151,6 +170,7 @@ class ChunkedUploader {
     required this.client,
     this.onReply,
     this.onProgress,
+    this.onSaved,
     this.pollInterval = const Duration(seconds: 2),
     this.missing,
     this.isCancelled,
@@ -161,10 +181,17 @@ class ChunkedUploader {
   }
 
   /// Reads a slice of [file] from an open handle.
-  static Future<List<int>> Function(int, int) fileReader(RandomAccessFile file) => (start, end) async {
+  static Future<List<int>> Function(int, int) fileReader(RandomAccessFile file) {
+    Future<void> last = Future.value(); // the handle has one position, so reads take turns
+    return (start, end) {
+      final read = last.then((_) async {
         await file.setPosition(start);
         return file.read(end - start);
-      };
+      });
+      last = read.then((_) {}, onError: (_) {});
+      return read;
+    };
+  }
 
   Future<Map<String, dynamic>> run() async {
     final total = length == 0 ? 0 : (length + partSize - 1) ~/ partSize;
@@ -186,6 +213,7 @@ class ChunkedUploader {
       _checkCancelled();
       final s = await _status();
       if (s['status'] == 'completed') return _node(s);
+      _tellSaved(s);
       await Future<void>.delayed(wait);
     }
   }
@@ -196,27 +224,80 @@ class ChunkedUploader {
   Future<void> _sendParts(List<int> parts) async {
     int sizeOf(int i) => (i + 1) * partSize > length ? length - i * partSize : partSize;
     var sent = length - parts.fold<int>(0, (s, i) => s + sizeOf(i));
-    for (final i in parts) {
-      _checkCancelled();
+    final partial = <int, int>{}; // part -> bytes sent so far
+    final running = <Future<void>>{};
+    var next = 0;
+    var throttled = false;
+    Object? error;
+    StackTrace? trace;
+    void report() {
+      if (error == null) onProgress?.call(math.min(length, partial.values.fold(sent, (s, n) => s + n)), length);
+    }
+
+    Future<void> send(int i) async {
       final start = i * partSize;
       final bytes = await read(start, start + sizeOf(i));
       if (bytes.length != sizeOf(i)) {
         throw ChunkedUploadException(0, 'The file changed while it was being uploaded');
       }
+      final hash = await _hash(bytes);
+      final clock = Stopwatch();
       final reply = await _request('PUT', '$uploadUrl/parts/$i', body: bytes, extra: {
         'Content-Type': 'application/octet-stream',
-        'X-Part-SHA256': sha256.convert(bytes).toString(),
+        'X-Part-SHA256': hash,
+      }, onBytes: (n) {
+        if (n == 0) clock..reset()..start(); // a new attempt
+        partial[i] = n;
+        report();
       });
+      partial.remove(i);
       sent += bytes.length;
-      onProgress?.call(sent, length);
-      var wait = reply['throttle'] == true;
-      while (wait) {
-        _checkCancelled();
-        await Future<void>.delayed(pollInterval);
-        wait = (await _status())['throttle'] == true;
+      if (clock.elapsed < _fast) {
+        _parallel = math.min(_parallel + 1, maxParallel);
+      } else if (clock.elapsed > _slow) {
+        _parallel = math.max(_parallel - 1, 1);
+      }
+      if (reply['throttle'] == true) throttled = true;
+      report();
+    }
+
+    report();
+    while (error == null && (next < parts.length || running.isNotEmpty)) {
+      while (next < parts.length && running.length < _parallel && !throttled) {
+        late final Future<void> job;
+        job = send(parts[next++]).then<void>((_) {}, onError: (Object e, StackTrace t) {
+          error ??= e;
+          trace ??= t;
+        }).whenComplete(() => running.remove(job));
+        running.add(job);
+      }
+      if (running.isNotEmpty) await Future.any(running.toList());
+      if (throttled && running.isEmpty && error == null) {
+        for (var wait = true; wait;) {
+          _checkCancelled();
+          final s = await _status();
+          wait = s['throttle'] == true;
+          if (wait) {
+            _tellSaved(s);
+            await Future<void>.delayed(pollInterval);
+          }
+        }
+        throttled = false;
       }
     }
+    if (error != null) {
+      await Future.wait(running.toList()); // the file handle stays open until nobody reads from it
+      Error.throwWithStackTrace(error!, trace!);
+    }
   }
+
+  void _tellSaved(Map<String, dynamic> status) {
+    final saved = status['savedBytes'] ?? status['storedBytes'];
+    if (saved is num) onSaved?.call(saved.toInt());
+  }
+
+  static Future<String> _hash(List<int> bytes) =>
+      bytes.length < 1 << 20 ? Future.value('${sha256.convert(bytes)}') : Isolate.run(() => '${sha256.convert(bytes)}');
 
   Future<Map<String, dynamic>> _status() async {
     final s = await _request('GET', uploadUrl);
@@ -235,26 +316,45 @@ class ChunkedUploader {
     String url, {
     List<int>? body,
     Map<String, String> extra = const {},
+    void Function(int sent)? onBytes,
   }) async {
     for (var attempt = 1;; attempt++) {
       _checkCancelled();
       try {
-        final req = http.Request(method, Uri.parse(url))..headers.addAll({...headers(), ...extra});
-        if (body != null) req.bodyBytes = body;
-        final res = await client
-            .send(req)
-            .then(http.Response.fromStream)
-            .timeout(const Duration(minutes: 5));
+        final moved = Stopwatch()..start();
+        final req = _Request(method, Uri.parse(url), body ?? const [], (n) {
+          _checkCancelled();
+          moved.reset();
+          onBytes?.call(n);
+        })
+          ..headers.addAll({...headers(), ...extra});
+        final res = await _unlessStalled(client.send(req).then(http.Response.fromStream), moved);
         final data = _decode(res.body);
         if (res.statusCode < 200 || res.statusCode >= 300) throw _error(res.statusCode, data);
         onReply?.call(data);
         return data;
       } catch (e) {
         final isFinal = e is ChunkedUploadException && _finalStatuses.contains(e.statusCode);
+        _checkCancelled();
         if (isFinal || attempt >= _maxTries) rethrow;
         await Future<void>.delayed(pollInterval * attempt);
       }
     }
+  }
+
+  static Future<T> _unlessStalled<T>(Future<T> work, Stopwatch moved) {
+    final result = Completer<T>();
+    final watch = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (moved.elapsed > _stall && !result.isCompleted) {
+        result.completeError(TimeoutException('The connection stopped responding', _stall));
+      }
+    });
+    work.then((v) {
+      if (!result.isCompleted) result.complete(v);
+    }, onError: (Object e, StackTrace t) {
+      if (!result.isCompleted) result.completeError(e, t);
+    });
+    return result.future.whenComplete(watch.cancel);
   }
 
   static Map<String, dynamic> _decode(String body) {
@@ -274,5 +374,32 @@ class ChunkedUploader {
       code: (err is Map ? err['code'] : data['code'])?.toString(),
       missing: (data['missing'] as List?)?.cast<int>() ?? const [],
     );
+  }
+}
+
+/// A request that tells how much of its body has gone out.
+class _Request extends http.BaseRequest {
+  final List<int> body;
+  final void Function(int sent) onBytes;
+  _Request(super.method, super.url, this.body, this.onBytes) {
+    contentLength = body.length;
+  }
+
+  @override
+  http.ByteStream finalize() {
+    super.finalize();
+    return http.ByteStream(_pieces());
+  }
+
+  Stream<List<int>> _pieces() async* {
+    if (body.isEmpty) return;
+    onBytes(0);
+    const piece = 256 * 1024;
+    final bytes = body is Uint8List ? body as Uint8List : Uint8List.fromList(body);
+    for (var at = 0; at < bytes.length; at += piece) {
+      final end = math.min(at + piece, bytes.length);
+      yield Uint8List.sublistView(bytes, at, end);
+      onBytes(end);
+    }
   }
 }

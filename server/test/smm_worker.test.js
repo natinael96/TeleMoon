@@ -25,6 +25,7 @@ const { Api } = telegram;
 console.log("Running TeleMoon SMM API & Worker improvement tests (M8, M10-M13, L2, L11, L14, L15, Posting Copy)...");
 
 await connectDB();
+await Node.init(); // the unique indexes below must exist first, also in a brand-new database
 
 const app = express();
 app.use(express.json());

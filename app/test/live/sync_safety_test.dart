@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:http/http.dart' as http;
+import 'package:app/chunked_upload.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:app/api_service.dart';
@@ -49,20 +51,22 @@ void main() {
     test('an interrupted upload continues instead of starting over', () async {
       final big = randomBytes(500 * 1024);
       await f('big.bin').writeAsBytes(big);
-      var parts = 0;
       final api = ApiService();
-      Future<Map<String, dynamic>> go({bool stop = false}) => api.uploadFile(
+      final line = _Line();
+      Future<Map<String, dynamic>> go() => resumableUpload(
+            collectionUrl: '$base/uploads',
+            headers: () => {'Authorization': 'Bearer ${api.token}'},
             file: f('big.bin'),
-            folderId: 'root',
-            onProgress: (sent, total) {
-              parts++;
-              if (stop && parts == 3) throw const SocketException('gone');
-            },
+            resumeKey: 'big',
+            body: {'name': 'big.bin', 'parentId': 'root'},
+            client: line,
           );
-      await expectLater(go(stop: true), throwsA(anything));
-      parts = 0;
+      line.dropAfter = 3;
+      await expectLater(go(), throwsA(isA<ChunkedUploadException>()));
+      expect(line.parts, 3);
+      line.dropAfter = null;
       final node = await go();
-      expect(parts, lessThan(8), reason: 'all 8 parts were sent again');
+      expect(line.parts, 8, reason: 'only the 5 parts that were missing are sent');
       expect(await web.content(node['id'] as String), big);
       expect((await web.names()).length, 1);
     });
@@ -78,4 +82,20 @@ void main() {
       expect(await web.names(), contains('up.txt'));
     });
   });
+}
+
+/// A connection that breaks for good after a number of upload parts.
+class _Line extends http.BaseClient {
+  final _real = http.Client();
+  int parts = 0;
+  int? dropAfter;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (request.method == 'PUT') {
+      if (dropAfter != null && parts >= dropAfter!) return http.StreamedResponse(const Stream.empty(), 403);
+      parts++;
+    }
+    return _real.send(request);
+  }
 }

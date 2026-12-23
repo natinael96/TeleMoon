@@ -179,7 +179,7 @@ For anyone working on the web or Flutter app. Drop links use the same steps unde
 ```
 POST   /api/uploads {name,size,mime,parentId}  -> { id, chunkSize, totalParts } or { dedup: true, node }
 PUT    /api/uploads/:id/parts/:idx             -> { size, partHash, throttle }
-GET    /api/uploads/:id                        -> { status, missing, storedBytes, throttle, error, node }
+GET    /api/uploads/:id                        -> { status, missing, storedBytes, savedBytes, throttle, error, node }
 POST   /api/uploads/:id/complete               -> the file, or 202 with Prefer: respond-async
 DELETE /api/uploads/:id                        cancel, and delete what was sent
 GET    /api/files/:id/segments                 -> { eligible, status, segments }

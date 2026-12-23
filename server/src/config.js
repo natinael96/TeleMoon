@@ -82,6 +82,9 @@ export const cfg = {
   session: process.env.TG_SESSION || "", // optional: reuse a saved session (or a premium user session)
   channel: process.env.TG_CHANNEL_ID || "", // "-100xxxxxxxxxx" or "@username"
 
+  // Pieces of one file sent to Telegram at the same time. One at a time waits a full round trip per 512 KB.
+  tgUploadWorkers: Math.max(1, Math.min(num(process.env.TG_UPLOAD_WORKERS, 8), 16)),
+
   // Storage chunking. Both limits are recalculated by applyAccountTier() after sign-in.
   premium: false,
   chunkBytes: initialLimits.chunkBytes,

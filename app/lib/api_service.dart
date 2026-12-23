@@ -679,25 +679,30 @@ class ApiService {
     required String folderId,
     String? name,
     void Function(int sent, int total)? onProgress,
+    void Function(int saved)? onSaved,
     bool Function()? isCancelled,
   }) async {
     final endpoint = '$baseUrl/uploads';
     final fileName = name ?? file.path.split(Platform.pathSeparator).last;
     try {
-      final hash = await hashFile(file.path);
+      // The hash lets the server skip a file it already has. It only knows that for files that fit in one
+      // Telegram message, and reading a long video twice delays its start by minutes.
+      final stat = await file.stat();
+      final hash = stat.size > 1 << 30 ? null : await hashFile(file.path);
       if (isCancelled?.call() ?? false) throw const UploadCancelled();
       return await resumableUpload(
         collectionUrl: endpoint,
         headers: () => {'Authorization': 'Bearer $_token'},
         file: file,
-        resumeKey: '$endpoint|$handle|$folderId|$fileName|$hash',
+        resumeKey: '$endpoint|$handle|$folderId|$fileName|${hash ?? '${stat.size}|${stat.modified.millisecondsSinceEpoch}'}',
         body: {
           'name': fileName,
           'parentId': folderId,
           'hash': hash,
-          'clientModifiedAt': file.lastModifiedSync().millisecondsSinceEpoch,
+          'clientModifiedAt': stat.modified.millisecondsSinceEpoch,
         },
         onProgress: onProgress,
+        onSaved: onSaved,
         isCancelled: isCancelled,
       );
     } on UploadCancelled {

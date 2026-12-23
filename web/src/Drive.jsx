@@ -328,9 +328,9 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
             }
             targetFolderId = currentId;
           }
-          await uploadFile(file, targetFolderId, ({ loaded, stored, total, phase }) => {
+          await uploadFile(file, targetFolderId, (p) => {
             setUploads((u) => u.map((x) => x.key === key
-              ? { ...x, pct: total ? (100 * loaded) / total : 100, stored, total, phase } : x));
+              ? { ...x, ...p, pct: p.total ? (100 * p.loaded) / p.total : 100 } : x));
           }, handle);
           setUploads((u) => u.map((x) => (x.key === key ? { ...x, pct: 100, status: "done" } : x)));
           refresh();

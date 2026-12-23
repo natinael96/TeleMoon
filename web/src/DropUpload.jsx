@@ -81,9 +81,9 @@ export default function DropUpload({ code, onExit }) {
         if (handle.cancelled) return;
         setUploads((u) => u.map((x) => (x.key === key ? { ...x, status: "up" } : x)));
         try {
-          const node = await uploadFileToDrop(code, ticket, file, ({ loaded, stored, total, phase }) => {
+          const node = await uploadFileToDrop(code, ticket, file, (p) => {
             setUploads((u) => u.map((x) => x.key === key
-              ? { ...x, pct: total ? (100 * loaded) / total : 100, stored, total, phase } : x));
+              ? { ...x, ...p, pct: p.total ? (100 * p.loaded) / p.total : 100 } : x));
           }, handle);
 
           setUploads((u) => u.map((x) => (x.key === key ? { ...x, pct: 100, status: "done" } : x)));

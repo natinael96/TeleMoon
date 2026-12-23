@@ -1,11 +1,14 @@
 /**
  * Resumable uploader shared by the drive and drop links.
  *
- * The file goes up in small parts (the server picks the size), one at a time. The server joins them
+ * The file goes up in small parts (the server picks the size), a few at a time. The server joins them
  * into Telegram-sized pieces in the background. If something breaks, adding the same file again
  * continues from the parts the server already has.
  */
 const MAX_TRIES = 5;
+const MAX_PARALLEL = 4;
+const FAST_MS = 20_000; // a part this quick leaves room for one more at the same time
+const SLOW_MS = 60_000; // this slow, and parts are only taking bandwidth from each other
 const FINAL_STATUSES = new Set([400, 401, 403, 404, 413]); // trying again will not help
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -28,10 +31,11 @@ async function sha256Hex(blob) {
   }
 }
 
-function putPart(url, headers, blob, hash, onBytes, handle) {
+function putPart(url, headers, blob, hash, onBytes, open) {
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
-    handle.xhr = x;
+    open.add(x);
+    x.onloadend = () => open.delete(x);
     x.open("PUT", url);
     for (const [k, v] of Object.entries(headers)) x.setRequestHeader(k, v);
     if (hash) x.setRequestHeader("X-Part-SHA256", hash);
@@ -54,7 +58,8 @@ function putPart(url, headers, blob, hash, onBytes, handle) {
  * @param onReply     sees every part/status reply (drop links renew their ticket from it)
  * @param body        JSON for creating the upload
  * @param resumeKey   identifies this destination in localStorage
- * @param onProgress  ({ loaded, stored, total, phase: "up" | "saving" })
+ * @param onProgress  ({ loaded, stored, total, speed, phase: "up" | "waiting" | "saving" })
+ *                    "waiting" = paused until Telegram has caught up; speed is bytes per second
  */
 export async function chunkedUpload({ base, headers, onReply = () => {}, body, file, resumeKey, onProgress, handle = {} }) {
   const storeKey = `tm_up:${resumeKey}:${file.name}:${file.size}:${file.lastModified}`;
@@ -112,27 +117,73 @@ export async function chunkedUpload({ base, headers, onReply = () => {}, body, f
   const total = file.size ? Math.ceil(file.size / partSize) : 0;
   const sizeOf = (i) => Math.min(partSize, file.size - i * partSize);
 
-  const sendParts = async (missing) => {
-    let loaded = file.size - missing.reduce((s, i) => s + sizeOf(i), 0);
-    const report = (extra = 0) =>
-      onProgress({ loaded: Math.min(loaded + extra, file.size), stored: 0, total: file.size, phase: "up" });
-    report();
-    for (const i of missing) {
-      const blob = file.slice(i * partSize, i * partSize + sizeOf(i));
-      const hash = await sha256Hex(blob);
-      const reply = await retry(() => putPart(`${url}/parts/${i}`, headers(), blob, hash, report, handle));
-      onReply(reply);
-      loaded += blob.size;
-      report();
-      // The server holds enough unsent data; let Telegram catch up before sending more.
-      for (let wait = reply.throttle; wait; ) {
-        await sleep(3000);
-        const s = await retry(() => call("GET", url));
-        if (s.status === "failed") throw new Error(s.error || "Telegram did not accept the file");
-        wait = s.throttle;
-      }
+  const speed = speedometer();
+  const open = new Set(); // requests in flight
+  handle.xhr = { abort: () => open.forEach((x) => x.abort()) };
+  let parallel = 2;
+
+  /** Paused: the server holds enough unsent data, so let Telegram catch up. */
+  const catchUp = async (loaded) => {
+    for (;;) {
+      const s = await retry(() => call("GET", url));
+      if (s.status === "failed") throw new Error(s.error || "Telegram did not accept the file");
+      if (!s.throttle) return speed.reset();
+      onProgress({ loaded: loaded(), stored: s.savedBytes ?? s.storedBytes ?? 0, total: file.size, speed: 0, phase: "waiting" });
+      await sleep(3000);
     }
   };
+
+  const sendParts = (missing) => new Promise((resolve, reject) => {
+    let done = file.size - missing.reduce((s, i) => s + sizeOf(i), 0);
+    const partial = new Map(); // part -> bytes sent so far
+    const loaded = () => Math.min(file.size, [...partial.values()].reduce((s, n) => s + n, done));
+    let next = 0, running = 0, paused = false, stopped = false, reported = 0;
+
+    const report = (force) => {
+      if (paused || stopped || (!force && Date.now() - reported < 250)) return;
+      reported = Date.now();
+      onProgress({ loaded: loaded(), stored: 0, total: file.size, speed: speed(loaded()), phase: "up" });
+    };
+    const send = async (i) => {
+      const blob = file.slice(i * partSize, i * partSize + sizeOf(i));
+      const hash = await sha256Hex(blob);
+      let began;
+      const reply = await retry(() => {
+        began = Date.now();
+        return putPart(`${url}/parts/${i}`, headers(), blob, hash, (n) => { partial.set(i, n); report(); }, open);
+      });
+      onReply(reply);
+      partial.delete(i);
+      done += blob.size;
+      const took = Date.now() - began;
+      if (took < FAST_MS) parallel = Math.min(parallel + 1, MAX_PARALLEL);
+      else if (took > SLOW_MS) parallel = Math.max(parallel - 1, 1);
+      report(true);
+      if (reply.throttle && !paused) {
+        paused = true;
+        await catchUp(loaded);
+        paused = false;
+      }
+    };
+    const pump = () => {
+      if (stopped) return;
+      while (!paused && running < parallel && next < missing.length) {
+        running++;
+        send(missing[next++]).then(
+          () => { running--; pump(); },
+          (e) => {
+            if (stopped) return;
+            stopped = true;
+            handle.xhr.abort();
+            reject(e);
+          }
+        );
+      }
+      if (running === 0 && next >= missing.length) resolve();
+    };
+    report(true);
+    pump();
+  });
 
   try {
     if (state.status !== "finalizing") {
@@ -149,6 +200,7 @@ export async function chunkedUpload({ base, headers, onReply = () => {}, body, f
         }
       }
     }
+    speed.reset();
     for (;;) {
       check();
       const s = await retry(() => call("GET", url));
@@ -157,7 +209,7 @@ export async function chunkedUpload({ base, headers, onReply = () => {}, body, f
         return s.node;
       }
       if (s.status === "failed") throw toError(0, { error: s.error, code: s.errorCode }, "Upload failed");
-      onProgress({ loaded: file.size, stored: s.storedBytes || 0, total: file.size, phase: "saving" });
+      onProgress({ loaded: file.size, stored: s.savedBytes ?? s.storedBytes ?? 0, total: file.size, speed: speed(s.savedBytes ?? 0), phase: "saving" });
       await sleep(1500);
     }
   } catch (e) {
@@ -172,11 +224,44 @@ export async function chunkedUpload({ base, headers, onReply = () => {}, body, f
   }
 }
 
+/** Bytes per second over the last 20 seconds. */
+function speedometer() {
+  let samples = [];
+  const read = (bytes) => {
+    const t = Date.now();
+    samples.push([t, bytes]);
+    while (samples.length > 2 && t - samples[0][0] > 20_000) samples.shift();
+    const [t0, b0] = samples[0];
+    return t - t0 < 1000 ? 0 : Math.max(0, ((bytes - b0) * 1000) / (t - t0));
+  };
+  read.reset = () => { samples = []; };
+  return read;
+}
+
+const size = (n) =>
+  n >= 2 ** 30 ? `${(n / 2 ** 30).toFixed(2)} GB` : n >= 2 ** 20 ? `${(n / 2 ** 20).toFixed(1)} MB` : `${Math.round(n / 1024)} KB`;
+
+function timeLeft(seconds) {
+  if (seconds < 60) return "under a minute left";
+  const min = Math.round(seconds / 60);
+  return min < 60 ? `${min} min left` : `${Math.floor(min / 60)} h ${min % 60} min left`;
+}
+
+/** "12.4% · 1.20 GB of 9.80 GB · 5.1 MB/s · 28 min left". Long files get a decimal, or the number seems stuck. */
+function progressLine(done, total, speed) {
+  if (!total) return "0%";
+  const pct = Math.min(100, (100 * done) / total);
+  const parts = [`${total >= 2 ** 30 ? (Math.floor(pct * 10) / 10).toFixed(1) : Math.floor(pct)}%`, `${size(done)} of ${size(total)}`];
+  if (speed > 0 && done < total) parts.push(`${size(speed)}/s`, timeLeft((total - done) / speed));
+  return parts.join(" · ");
+}
+
 /** One line for an upload row. */
 export function uploadLabel(u) {
   if (u.status === "error") return `failed — ${u.err}`;
   if (u.status === "done") return "stored ✓";
   if (u.status === "queued") return "waiting";
-  if (u.phase === "saving") return `saving to Telegram · ${Math.round(u.total ? (100 * u.stored) / u.total : 100)}%`;
-  return `${Math.round(u.pct)}%`;
+  if (u.phase === "saving") return `saving to Telegram · ${progressLine(u.stored, u.total, u.speed)}`;
+  if (u.phase === "waiting") return `${Math.floor(u.pct)}% · waiting for Telegram, ${size(u.stored)} saved`;
+  return progressLine(u.loaded || 0, u.total, u.speed);
 }

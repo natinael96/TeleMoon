@@ -83,6 +83,8 @@ try {
     getEntity: async () => ent,
     getInputEntity: async () => new Api.InputPeerChannel({ channelId: ent.id, accessHash: ent.accessHash }),
     sendFile: async (_t, o) => {
+      assert.ok(o.workers > 1, "pieces go to Telegram in parallel");
+      o.progressCallback?.(0.5);
       if (gate) await gate;
       if (failSends > 0) { failSends--; throw new Error("TELEGRAM_DOWN"); }
       const id = nextId++;
@@ -182,7 +184,9 @@ try {
   let throttled = false;
   for (let i = 0; i < 9; i++) throttled = (await put(u4.id, i, slow, 1000)).data.throttle;
   assert.equal(throttled, true);
-  assert.equal((await req("GET", `/uploads/${u4.id}`, null, H)).data.throttle, true);
+  const s4a = (await req("GET", `/uploads/${u4.id}`, null, H)).data;
+  assert.equal(s4a.throttle, true);
+  assert.deepEqual([s4a.storedBytes, s4a.savedBytes], [0, 1500], "half of the first message is on its way");
   const async4 = await req("POST", `/uploads/${u4.id}/complete`, {}, { ...H, Prefer: "respond-async" });
   assert.equal(async4.status, 202);
   open();

@@ -66,7 +66,7 @@ GET|POST /files/:id/segments                   playable MP4 parts of a large vid
 - **Boot without TG env** → API runs, storage endpoints 503, `/status.error` says why. UI lands on the Connect screen with an explainer.
 - **No channel linked** → Connect screen: paste invite link/@name/-100 id, or pick a dialog (user mode). Bot-mode fallback: post in channel, copy `[setup] channel id` from logs, paste it into the box.
 - **Session churn**: bot re-auths each boot; to pin, copy the logged `TG_SESSION=` into env.
-- **FLOOD_WAIT**: GramJS auto-sleeps on short waits. Symptom of hammering: parallel transfers stall — transfers are deliberately serialized client-side.
+- **FLOOD_WAIT**: GramJS auto-sleeps on short waits. Symptom of hammering: transfers stall. Files go one at a time; lower `TG_UPLOAD_WORKERS` (8 pieces of a file in parallel) if it keeps happening.
 - **Message deleted in Telegram by hand** → download 502 for that chunk. No repair tool yet (roadmap).
 - Chunk files land in `TMP_DIR/uploads/<id>`, removed after send; idle uploads are purged after 24 h. Expect 2–3 × `CHUNK_MB` per running upload, plus 2.5 × the source while a video is split.
 
@@ -95,6 +95,7 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 - 2026-12-23 Sign-up is its own labelled button on web and app (`/auth/signup`, `/auth/login`); people did not understand the single door. `/auth/enter` stays for older apps.
 - 2026-12-23 "Connect Telegram": the bot shows a channel button (`KeyboardButtonRequestPeer`) and Telegram makes the bot admin of the picked channel. `t.me/<bot>?startchannel` is the fallback for clients without that button.
 - 2026-12-23 `release-app.yml` publishes version 1.1.<run> for every push to main that touches `app/`. The app looks at the newest release at start, every 3 h and on resume. Windows swaps its own files and restarts; Android opens the system installer. Android needs the signing secrets (see app/README.md).
+- 2026-12-23 Faster uploads: 8 pieces in parallel to Telegram (GramJS sends one per round trip by default), 1–4 parts in parallel from clients depending on how quick parts are, request timeout 30 min. The app skips the whole-file hash above 1 GB. Status has `savedBytes` (includes the message being sent).
 
 ## Roadmap
 

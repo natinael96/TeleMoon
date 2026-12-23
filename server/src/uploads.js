@@ -221,6 +221,7 @@ async function writePart(req, up, idx, c, file, expected, claimed) {
 /* ------------------------------------------------------ flush to Telegram */
 
 const flushers = new Map(); // upload id -> { promise, again }
+const sending = new Map(); // upload id -> { idx, bytes } of the chunk on its way to Telegram
 
 /** Send every ready chunk. One flusher per upload; callers share it. Rejects if Telegram refuses. */
 function flush(id) {
@@ -242,6 +243,7 @@ function flush(id) {
       }
     } finally {
       flushers.delete(id);
+      sending.delete(id);
     }
   })();
   flushers.set(id, state);
@@ -294,6 +296,7 @@ async function sendChunk(up, c) {
     patch.server_hash = hash;
   }
 
+  sending.set(up.id, { idx: c, bytes: 0 });
   let sent = { idx: c, size, msg_id: null, channel_id: null };
   const known = patch.server_hash && (await findVerifiedBlob(up.user_id, patch.server_hash, up.size));
   if (!known) {
@@ -303,7 +306,9 @@ async function sendChunk(up, c) {
     const drop = up.drop_code ? `;drop=${up.drop_code}` : "";
     const label = total > 1 ? ` (Part ${c + 1}/${total})` : "";
     const caption = `tm1;f=${up.name.slice(0, 200)};p=${c + 1}/${total}${drop}\n📁 ${up.name}${label}`;
-    sent = { ...sent, channel_id: channelId, msg_id: await sendWithRetry(up.id, file, name, caption, peerRef(channelId)) };
+    sent = { ...sent, channel_id: channelId, msg_id: await sendWithRetry(up.id, file, name, caption, peerRef(channelId), (done) => {
+      sending.set(up.id, { idx: c, bytes: Math.min(size, Math.round(done * size)) });
+    }) };
   }
 
   const saved = await Upload.updateOne(
@@ -316,10 +321,10 @@ async function sendChunk(up, c) {
   await fsp.rm(file, { force: true }).catch(() => {});
 }
 
-async function sendWithRetry(id, file, name, caption, peer) {
+async function sendWithRetry(id, file, name, caption, peer, onProgress) {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await sendDocument(file, name, caption, peer);
+      return await sendDocument(file, name, caption, peer, { onProgress });
     } catch (e) {
       if (attempt >= 3 || !(await Upload.exists({ id }))) throw e;
       await new Promise((r) => setTimeout(r, 2000 * attempt));
@@ -460,12 +465,15 @@ export async function uploadStatus(up) {
   if (up.status === "finalizing") finalize(up.id).catch(() => {});
   else if (up.status === "active" && waiting > 0) startFlush(up.id);
 
+  const storedBytes = (up.sent_chunks || []).reduce((s, c) => s + c.size, 0);
+  const current = sending.get(up.id);
   return {
     ...base,
     chunkSize: up.part_size,
     expectedParts: partCount(up),
     missing: up.status === "finalizing" ? [] : await missingParts(up),
-    storedBytes: (up.sent_chunks || []).reduce((s, c) => s + c.size, 0),
+    storedBytes,
+    savedBytes: storedBytes + (current && !isSent(up, current.idx) ? current.bytes : 0), // includes the message being sent
     throttle: up.status === "active" && waiting >= MAX_WAITING_CHUNKS,
   };
 }

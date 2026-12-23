@@ -109,9 +109,11 @@ function spawnWorkerProcess() {
     res.status(err?.status || 500).json({ error: err?.message || "Internal server error" });
   });
 
-  app.listen(cfg.port, () =>
+  const server = app.listen(cfg.port, () =>
     console.log(`TeleMoon server → http://localhost:${cfg.port}`)
   );
+  // Node gives a request 5 minutes by default, which cuts off upload parts on slow connections.
+  server.requestTimeout = 30 * 60 * 1000;
 
   startBackgroundJobs();
   spawnWorkerProcess();

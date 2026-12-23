@@ -18,13 +18,34 @@ String formatSize(num bytes) {
   return '$bytes B';
 }
 
+/// "12.4% · 1.20 GB of 9.80 GB · 5.1 MB/s · 28 min left". Long files get a decimal, or the number seems stuck.
+String progressLine(int done, int total, double speed) {
+  if (total == 0) return '0%';
+  final pct = (100 * done / total).clamp(0, 100);
+  return [
+    total >= 1 << 30 ? '${((pct * 10).floor() / 10).toStringAsFixed(1)}%' : '${pct.floor()}%',
+    '${formatSize(done)} of ${formatSize(total)}',
+    if (speed > 0 && done < total) ...['${formatSize(speed.round())}/s', _timeLeft((total - done) / speed)],
+  ].join(' · ');
+}
+
+String _timeLeft(double seconds) {
+  if (seconds < 60) return 'under a minute left';
+  final min = (seconds / 60).round();
+  return min < 60 ? '$min min left' : '${min ~/ 60} h ${min % 60} min left';
+}
+
 /// The uploads box above the status bar. Takes no space when there is nothing to show.
 class UploadsPanel extends StatelessWidget {
   const UploadsPanel({super.key});
 
   static String _label(UploadItem i) => switch (i.state) {
         UploadState.waiting => 'waiting',
-        UploadState.sending => '${(i.progress * 100).floor()}%',
+        UploadState.sending when i.sent == null => 'checking the file…',
+        UploadState.sending when i.saved != null =>
+          '${(i.progress * 100).floor()}% · waiting for Telegram, ${formatSize(i.saved!)} saved',
+        UploadState.sending => progressLine(i.sent!, i.total, i.speed),
+        UploadState.saving when i.saved != null => 'saving to Telegram · ${progressLine(i.saved!, i.total, i.speed)}',
         UploadState.saving => 'saving to Telegram…',
         UploadState.done => 'stored ✓',
         UploadState.failed => i.error ?? 'did not finish',
@@ -70,7 +91,7 @@ class UploadsPanel extends StatelessWidget {
                           Padding(
                             padding: const EdgeInsets.only(top: 4),
                             child: LinearProgressIndicator(
-                              value: item.state == UploadState.saving ? null : item.progress,
+                              value: item.state == UploadState.saving || item.sent == null ? null : item.progress,
                               minHeight: 2,
                               color: scheme.primary,
                               backgroundColor: _line(context),
