@@ -12,6 +12,8 @@ import 'sync/sync_engine.dart';
 import 'sync/sync_setup.dart';
 import 'upload_queue.dart';
 import 'widgets/drive_actions.dart';
+import 'widgets/forgot_password.dart';
+import 'widgets/shared_and_trash.dart';
 import 'widgets/track_folder.dart';
 import 'widgets/connect_telegram.dart';
 import 'widgets/update_banner.dart';
@@ -296,8 +298,20 @@ class _AuthScreenState extends State<AuthScreen> {
       final res = _signingUp
           ? await ApiService().signUp(_handleController.text, _passController.text, inviteCode: _inviteController.text)
           : await ApiService().login(_handleController.text, _passController.text);
-      if (!mounted) return;
+      if (mounted) _enter(res);
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
 
+  Future<void> _forgot() async {
+    final res = await showDialog<Map<String, dynamic>>(context: context, builder: (_) => ForgotPasswordDialog(handle: _handleController.text));
+    if (res != null && mounted) _enter(res);
+  }
+
+  void _enter(Map<String, dynamic> res) {
       final user = res['user'];
       final channelId = user != null ? user['channel_id']?.toString() : null;
       if (channelId != null && channelId.trim().isNotEmpty) {
@@ -313,11 +327,6 @@ class _AuthScreenState extends State<AuthScreen> {
           MaterialPageRoute(builder: (_) => const LinkStorageScreen()),
         );
       }
-    } catch (e) {
-      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
   }
 
   @override
@@ -454,6 +463,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                   child: Text(_signingUp ? 'I have an account' : 'Sign up'),
                 ),
+                if (!_signingUp) TextButton(onPressed: _loading ? null : _forgot, child: const Text('Forgot password?')),
                 const SizedBox(height: 18),
                 InkWell(
                   onTap: () async {
@@ -1383,7 +1393,10 @@ class _DriveScreenState extends State<DriveScreen> {
               ),
             ),
             onSelected: (value) async {
-              if (value == 'upload_keys') {
+              if (value == 'shared' || value == 'trash') {
+                await Navigator.push(context, MaterialPageRoute(builder: (_) => value == 'shared' ? const SharedScreen() : const TrashScreen()));
+                if (mounted) await _fetchDrive(quiet: true);
+              } else if (value == 'upload_keys') {
                 _openUploadKeysDialog();
               } else if (value == 'send_with_key') {
                 showDropUploadScreen(context, onUploaded: _fetchDrive);
@@ -1415,6 +1428,26 @@ class _DriveScreenState extends State<DriveScreen> {
                 ),
               ),
               const PopupMenuDivider(height: 1),
+              PopupMenuItem<String>(
+                value: 'shared',
+                child: Row(
+                  children: [
+                    Icon(Icons.people_outline, size: 18, color: moonColor),
+                    const SizedBox(width: 10),
+                    const Text('Shared with me'),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'trash',
+                child: Row(
+                  children: [
+                    Icon(Icons.delete_outline, size: 18, color: moonColor),
+                    const SizedBox(width: 10),
+                    const Text('Trash'),
+                  ],
+                ),
+              ),
               PopupMenuItem<String>(
                 value: 'upload_keys',
                 child: Row(
@@ -1807,6 +1840,15 @@ class _DriveScreenState extends State<DriveScreen> {
                   color: isFolder ? moonColor : mutedColor,
                   size: 28,
                 ),
+                const Spacer(),
+                IconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: Icon(Icons.person_add_alt, size: 18, color: mutedColor),
+                  tooltip: 'Share with people',
+                  onPressed: () => showDialog<void>(context: context, builder: (_) => PeopleDialog(node: node)),
+                ),
+                const SizedBox(width: 10),
                 // Tracking toggle icon button on card
                 IconButton(
                   padding: EdgeInsets.zero,

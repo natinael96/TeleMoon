@@ -23,6 +23,7 @@ import { authApiKey, authUploadTicket, requireAdmin, requireSessionAuth } from "
 import { checkBinaries, getDiskStats } from "./ffmpeg.js";
 import { purgeFileNodesPermanent } from "./jobs.js";
 import { validatePublicHttpUrl } from "./keepalive.js";
+import { record } from "./activity.js";
 import { deleteMessages, normalizeChannelRef, sendDocument, tg } from "./telegram.js";
 import { cleanupIdleUploads } from "./uploads.js";
 import { maybeCreateVideoJob, sanitizeVideoError } from "./video-jobs.js";
@@ -429,6 +430,7 @@ async function doFinalizeUploadSession(sessionId) {
         skipBlobHashIndex: true,
       });
       node = res.node;
+      await record(session.user_id, { label: "API upload" }, "upload", { node });
       if (node.blob_id && session.size > 0) {
         await saveApiKeyBlob({
           userId: session.user_id,
@@ -637,10 +639,12 @@ v1.delete("/api-keys/:id", requireSessionAuth, async (req, res) => {
 });
 
 v1.delete("/shares/:id", requireSessionAuth, async (req, res) => {
+  const share = await Share.findOne({ id: req.params.id }).lean();
   const result = await revokeShare(req.params.id, req.user.id);
   if (!result.ok) {
     return bad(res, result.status, result.status === 403 ? "Forbidden" : "Share link not found");
   }
+  await record(req.user.id, req.user.id, "link_removed", { node: await getNode(share.file_id) });
   res.json({ ok: true });
 });
 
@@ -1212,6 +1216,7 @@ v1.post("/v1/upload", rejectBrowserCors, authApiKey("upload"), async (req, res) 
         skipBlobHashIndex: true,
       });
       node = resNode.node;
+      await record(req.apiUser.id, { label: "API upload" }, "upload", { node });
       if (node.blob_id && received > 0) {
         await saveApiKeyBlob({
           userId: req.apiUser.id,

@@ -4,12 +4,14 @@ import { uploadLabel } from "./upload.js";
 import VideoSegments from "./VideoSegments.jsx";
 import { useTheme } from "./theme.js";
 import FolderShareModal from "./FolderShareModal.jsx";
+import ShareModal from "./ShareModal.jsx";
+import AccountModal from "./AccountModal.jsx";
 import ApiKeysModal from "./ApiKeysModal.jsx";
 import HostCheckModal from "./HostCheckModal.jsx";
 import {
   Crescent, MoonProgress, iconFor, UploadIcon, PlusIcon, SearchIcon,
-  DownloadIcon, TrashIcon, EditIcon, XIcon, LogoutIcon, ChevR, ShareIcon,
-  SyncIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon, KeyIcon, ServerIcon,
+  DownloadIcon, TrashIcon, EditIcon, XIcon, ChevR, ShareIcon,
+  SyncIcon, RestoreIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon, KeyIcon, ServerIcon,
 } from "./icons.jsx";
 
 const fmtBytes = (n) => {
@@ -39,7 +41,7 @@ function ActionModal({ modal, onClose, onConfirm }) {
     if (res) setErr(res);
   };
 
-  const title = modal.type === "mkdir" ? "New folder" : modal.type === "rename" ? "Rename" : "Delete";
+  const title = modal.type === "mkdir" ? "New folder" : modal.type === "rename" ? "Rename" : modal.forever ? "Delete for good" : "Move to trash";
 
   return (
     <div className="modal" onClick={onClose}>
@@ -52,8 +54,10 @@ function ActionModal({ modal, onClose, onConfirm }) {
           <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
             {modal.type === "remove" ? (
               <p style={{ margin: 0, fontSize: "0.95rem", lineHeight: 1.4 }}>
-                Permanently delete "{modal.node.name}"?<br/>
-                <span className="dim" style={{ fontSize: "0.85rem" }}>This also removes it from the Telegram channel.</span>
+                {modal.forever ? <>Delete “{modal.node.name}” for good?</> : <>Move “{modal.node.name}” to the trash?</>}<br/>
+                <span className="dim" style={{ fontSize: "0.85rem" }}>
+                  {modal.forever ? "It is removed from the Telegram channel too. This cannot be undone." : "You can restore it for 30 days."}
+                </span>
               </p>
             ) : (
               <input ref={inputRef} value={val} onChange={e => setVal(e.target.value)}
@@ -67,7 +71,7 @@ function ActionModal({ modal, onClose, onConfirm }) {
             <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end", marginTop: "4px" }}>
               <button type="button" className="btn" onClick={onClose}>Cancel</button>
               <button type="submit" className={modal.type === "remove" ? "btn btn-danger" : "btn btn-moon"}>
-                {modal.type === "remove" ? "Delete" : "Confirm"}
+                {modal.type !== "remove" ? "Confirm" : modal.forever ? "Delete for good" : "Move to trash"}
               </button>
             </div>
           </form>
@@ -77,48 +81,19 @@ function ActionModal({ modal, onClose, onConfirm }) {
   );
 }
 
-function ShareModal({ modal, onClose }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    navigator.clipboard.writeText(modal.url);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-  return (
-    <div className="modal" onClick={onClose}>
-      <div className="modal-card" style={{ maxWidth: 460, minHeight: 'auto' }} onClick={e => e.stopPropagation()}>
-        <header>
-          <span className="upname">Share link</span>
-          <button type="button" className="ghost" onClick={onClose}><XIcon /></button>
-        </header>
-        <div className="modal-body" style={{ minHeight: 'auto', padding: "24px 20px", display: "block" }}>
-          <p style={{ margin: "0 0 16px", fontSize: "0.95rem" }}>
-            Anyone with this link can download "{modal.node.name}".
-          </p>
-          <div style={{ display: "flex", gap: 8 }}>
-            <input readOnly value={modal.url} 
-              style={{ flex: 1, padding: "10px 12px", borderRadius: "14px", border: "1px solid var(--line)", background: "var(--ink-2)", outline: "none", color: "var(--text)", fontFamily: "var(--mono)", fontSize: "0.85rem" }} 
-              onClick={e => e.target.select()} />
-            <button className="btn btn-moon" onClick={copy}>{copied ? "Copied!" : "Copy"}</button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function MoveModal({ modal, onClose, onConfirm }) {
   const [folders, setFolders] = useState([]);
-  const [selected, setSelected] = useState("root");
+  const [selected, setSelected] = useState("");
+  const guest = modal.guest;
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
 
   useEffect(() => {
-    api.folderTree()
+    api.folderTree(guest ? modal.node.parent_id : undefined)
       .then((data) => {
         const valid = (data.folders || []).filter((f) => f.id !== modal.node.id);
         setFolders(valid);
-        setSelected(modal.node.parent_id === "root" ? (valid[0]?.id || "root") : "root");
+        setSelected(guest ? valid.find((f) => f.id !== modal.node.parent_id)?.id || "" : modal.node.parent_id === "root" ? (valid[0]?.id || "root") : "root");
       })
       .catch((e) => setErr(e.message))
       .finally(() => setLoading(false));
@@ -158,10 +133,10 @@ function MoveModal({ modal, onClose, onConfirm }) {
                   fontSize: "0.95rem"
                 }}
               >
-                <option value="root">🏠 Home (Root)</option>
+                {guest ? !selected && <option value="">No other folder here</option> : <option value="root">Home</option>}
                 {folders.filter((f) => f.id !== "root").map((f) => (
                   <option key={f.id} value={f.id} disabled={f.id === modal.node.parent_id}>
-                    📁 {f.name} {f.id === modal.node.parent_id ? "(current)" : ""}
+                    {f.name} {f.id === modal.node.parent_id ? "(current)" : ""}
                   </option>
                 ))}
               </select>
@@ -179,6 +154,9 @@ function MoveModal({ modal, onClose, onConfirm }) {
     </div>
   );
 }
+
+const PLACES = [["root", "Home"], ["shared", "Shared with me"], ["trash", "Trash"]];
+const OWNER = { role: "owner", sharedRoot: false };
 
 export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
   const { theme, toggleTheme } = useTheme();
@@ -223,6 +201,11 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
   const folderInput = useRef(null);
   const queue = useRef(Promise.resolve());
   const cwd = stack[stack.length - 1];
+  const place = ["shared", "trash"].includes(stack[0].id) ? stack[0].id : "root";
+  const listing = cwd.id === place && place !== "root"; // the list of shared things or the trash, not a real folder
+  const [access, setAccess] = useState(OWNER); // what this person may do in the open folder
+  const mine = place === "root";
+  const canEdit = !listing && access.role !== "viewer";
 
   const refresh = useCallback(async () => {
     setLoading(true); setError("");
@@ -231,8 +214,16 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
         const { results } = await api.search(q.trim());
         setItems(results); setSearching(true);
       } else {
-        const { children } = await api.children(cwd.id);
-        setItems(children); setSearching(false);
+        let rows;
+        let rights = OWNER;
+        if (cwd.id === "shared") rows = (await api.shared()).shared;
+        else if (cwd.id === "trash") rows = (await api.trash()).trash.filter((n) => !n.inside);
+        else {
+          const d = await api.children(cwd.id);
+          rows = d.children;
+          rights = { role: d.role || "owner", sharedRoot: d.sharedRoot };
+        }
+        setItems(rows); setAccess(rights); setSearching(false);
       }
     } catch (e) { setError(e.message); }
     finally { setLoading(false); }
@@ -262,16 +253,20 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
   }, [refresh]);
 
   async function open(node) {
+    if (cwd.id === "trash" && !searching) return;
     if (node.type === "folder") {
-      setQ("");
-      const { breadcrumb } = await api.children(node.id);
-      setStack(breadcrumb);
+      try {
+        const { breadcrumb, role } = await api.children(node.id);
+        setQ("");
+        setStack(role && role !== "owner" ? [{ id: "shared", name: "Shared with me" }, ...breadcrumb] : breadcrumb);
+      } catch (e) { setToastMessage(e.message); }
     } else { setSegment(null); setPreview(node); }
   }
 
   const folderCache = useRef({});
 
   function enqueue(items, emptyFolders = []) {
+    if (!canEdit) return setToastMessage("You can only look here. Open a folder of your own to upload.");
     const parentId = cwd.id;
     
     // Process empty folders first
@@ -353,18 +348,10 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
 
   function mkdir() { setModal({ type: "mkdir" }); }
   function rename(node) { setModal({ type: "rename", node }); }
-  function remove(node) { setModal({ type: "remove", node }); }
-  async function share(node) {
-    if (!node) return;
-    if (node.type === "folder" || node.id === cwd.id) {
-      setModal({ type: "folder-share", node });
-      return;
-    }
-    try {
-      const { shareId } = await api.share(node.id);
-      const url = `${window.location.origin}/api/share/${shareId}/content`;
-      setModal({ type: "share", url, node });
-    } catch (e) { setModal({ type: "error", error: e.message }); }
+  function remove(node, forever = false) { setModal({ type: "remove", node, forever }); }
+  function go(id, name) { setQ(""); setStack([{ id, name }]); }
+  async function quietly(step, done) {
+    try { await step(); setToastMessage(done); refresh(); } catch (e) { setToastMessage(e.message); }
   }
 
   async function handleAutoOrganize() {
@@ -469,7 +456,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
 
   return (
     <div className="app"
-      onDragOver={(e) => { if (isOsDrag(e)) { e.preventDefault(); setDragOver(true); } }}
+      onDragOver={(e) => { if (isOsDrag(e) && canEdit) { e.preventDefault(); setDragOver(true); } }}
       onDragLeave={(e) => { if (e.target === e.currentTarget) setDragOver(false); }}
       onDrop={onDrop}>
 
@@ -485,16 +472,16 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
           <button className="btn" onClick={() => setModal({ type: "api-keys" })} title="Manage API keys for external uploads">
             <KeyIcon /> API Keys
           </button>
-          <button className="btn" onClick={() => share(cwd)} title="Create or manage drop upload link to receive files">
+          <button className="btn" disabled={!mine} onClick={() => setModal({ type: "folder-share", node: cwd })} title="Create or manage drop upload link to receive files">
             <SendIcon /> Upload Link
           </button>
-          <button className="btn" onClick={mkdir}><PlusIcon /> New folder</button>
-          <button className="btn" onClick={() => folderInput.current.click()}>
+          <button className="btn" disabled={!canEdit} onClick={mkdir}><PlusIcon /> New folder</button>
+          <button className="btn" disabled={!canEdit} onClick={() => folderInput.current.click()}>
             <UploadIcon /> Folder
           </button>
           <input ref={folderInput} type="file" multiple webkitdirectory="true" hidden
             onChange={(e) => { enqueue([...e.target.files]); e.target.value = ""; }} />
-          <button className="btn btn-moon" onClick={() => fileInput.current.click()}>
+          <button className="btn btn-moon" disabled={!canEdit} onClick={() => fileInput.current.click()}>
             <UploadIcon /> File
           </button>
           <input ref={fileInput} type="file" multiple hidden
@@ -507,12 +494,17 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
           >
             {theme === "light" ? <MoonIcon /> : <SunIcon />}
           </button>
-          <button className="ghost user" title={`@${user.handle} — sign out`} onClick={onLogout}>
+          <button className="ghost user" title={`@${user.handle}: account, activity, sign out`} onClick={() => setModal({ type: "account" })}>
             <span className="avatar">{user.handle?.[0]?.toUpperCase() || "@"}</span>
-            <LogoutIcon />
           </button>
         </div>
       </header>
+
+      <nav className="tabs places" aria-label="Places">
+        {PLACES.map(([id, name]) => (
+          <button key={id} className={place === id && !searching ? "on" : ""} aria-current={place === id && !searching ? "page" : undefined} onClick={() => go(id, name)}>{name}</button>
+        ))}
+      </nav>
 
       <nav className="crumbs" aria-label="Breadcrumb">
         {searching ? (
@@ -531,7 +523,8 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
               onClick={() => setStack(stack.slice(0, i + 1))}>{c.name}</button>
           </span>
         ))}
-        {!searching && (
+        {!searching && !mine && !listing && <span className="dim mono" style={{ marginLeft: "auto" }}>{access.role === "editor" ? "you can edit" : "view only"}</span>}
+        {!searching && mine && (
           <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10 }}>
             <button
               className="ghost"
@@ -580,7 +573,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
         {!loading && error && <div className="empty err">{error}</div>}
         {!loading && !error && items.length === 0 && (
           <div className="empty">
-            {searching ? "Nothing matches." : "This folder is empty — drop files anywhere to upload."}
+            {searching ? "Nothing matches." : cwd.id === "shared" ? "Nobody has shared anything with you yet." : cwd.id === "trash" ? "The trash is empty." : !canEdit ? "This folder is empty." : "This folder is empty — drop files anywhere to upload."}
           </div>
         )}
 
@@ -590,14 +583,14 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
               const Icon = iconFor(n);
               return (
                 <div key={n.id} className="card node" tabIndex={0} role="button"
-                  draggable
+                  draggable={searching || canEdit}
                   onDragStart={(e) => e.dataTransfer.setData("application/x-telemoon-node", n.id)}
                   onDragOver={(e) => { if (n.type === "folder" && !isOsDrag(e)) e.preventDefault(); }}
                   onDrop={(e) => n.type === "folder" && dropOnFolder(e, n)}
                   onClick={() => open(n)}
                   onKeyDown={(e) => e.key === "Enter" && open(n)}>
                   <div className="card-ico">
-                    {n.type === "file" && n.mime?.startsWith("image/") && n.size < 5 * 1024 * 1024 ? (
+                    {n.type === "file" && cwd.id !== "trash" && n.mime?.startsWith("image/") && n.size < 5 * 1024 * 1024 ? (
                       <img src={api.fileUrl(n.id)} alt={n.name} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '4px' }} />
                     ) : (
                       <Icon className={n.type === "folder" ? "c-moon" : "c-mut"} />
@@ -605,37 +598,53 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
                   </div>
                   <div className="card-name" title={n.name}>{n.name}</div>
                   <div className="card-meta mono dim" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <span>{n.type === "file" ? `${fmtBytes(n.size)} · ` : ""}{fmtDate(n.updated_at)}</span>
+                    <span>{n.type === "file" ? `${fmtBytes(n.size)} · ` : ""}{n.owner ? `@${n.owner} · ${n.role === "editor" ? "can edit" : "view"}` : fmtDate(n.deleted_at || n.updated_at)}</span>
                     {trackedIds.includes(n.id) && <span className="badge-tracked">TRACKED</span>}
                   </div>
                   <div className="card-acts" onClick={(e) => e.stopPropagation()} onDragStart={(e) => e.stopPropagation()}>
-                    <button
-                      className="ghost"
-                      style={{ color: trackedIds.includes(n.id) ? "var(--moon)" : undefined }}
-                      onClick={() => toggleTrack(n.id, n.name)}
-                      title={trackedIds.includes(n.id) ? "Tracked for sync (click to untrack)" : "Track for sync"}
-                    >
-                      <SyncIcon />
-                    </button>
-                    <button
-                      className="ghost"
-                      onClick={() => share(n)}
-                      title={n.type === "folder" ? "Send a link / Share folder" : "Share file"}
-                    >
-                      {n.type === "folder" ? <SendIcon /> : <ShareIcon />}
-                    </button>
-                    <button className="ghost" onClick={() => setModal({ type: "move", node: n })} title="Move to folder"><MoveIcon /></button>
-                    <button
-                      type="button"
-                      className="ghost"
-                      title={downloadingId === n.id ? "Downloading…" : "Download"}
-                      disabled={downloadingId === n.id}
-                      onClick={(e) => handleDownload(e, n)}
-                    >
-                      <DownloadIcon className={downloadingId === n.id ? "spin" : ""} />
-                    </button>
-                    <button className="ghost" onClick={() => rename(n)} title="Rename"><EditIcon /></button>
-                    <button className="ghost danger" onClick={() => remove(n)} title="Delete"><TrashIcon /></button>
+                    {cwd.id === "trash" && !searching ? (
+                      <>
+                        <button className="ghost" onClick={() => quietly(() => api.restore(n.id), `Restored “${n.name}”`)} title="Restore"><RestoreIcon /></button>
+                        <button className="ghost danger" onClick={() => remove(n, true)} title="Delete for good"><TrashIcon /></button>
+                      </>
+                    ) : (
+                      <>
+                        {(mine || searching) && (
+                          <>
+                            <button
+                              className="ghost"
+                              style={{ color: trackedIds.includes(n.id) ? "var(--moon)" : undefined }}
+                              onClick={() => toggleTrack(n.id, n.name)}
+                              title={trackedIds.includes(n.id) ? "Tracked for sync (click to untrack)" : "Track for sync"}
+                            >
+                              <SyncIcon />
+                            </button>
+                            <button className="ghost" onClick={() => setModal({ type: "share", node: n })} title="Share"><ShareIcon /></button>
+                          </>
+                        )}
+                        {(canEdit || searching) && (
+                          <button className="ghost" onClick={() => setModal({ type: "move", node: n, guest: !mine && !searching })} title="Move to folder"><MoveIcon /></button>
+                        )}
+                        <button
+                          type="button"
+                          className="ghost"
+                          title={downloadingId === n.id ? "Downloading…" : "Download"}
+                          disabled={downloadingId === n.id}
+                          onClick={(e) => handleDownload(e, n)}
+                        >
+                          <DownloadIcon className={downloadingId === n.id ? "spin" : ""} />
+                        </button>
+                        {(canEdit || searching) && (
+                          <>
+                            <button className="ghost" onClick={() => rename(n)} title="Rename"><EditIcon /></button>
+                            <button className="ghost danger" onClick={() => remove(n)} title="Move to trash"><TrashIcon /></button>
+                          </>
+                        )}
+                        {cwd.id === "shared" && !searching && (
+                          <button className="ghost" onClick={() => quietly(() => api.leaveShared(n.id), `“${n.name}” is off your list`)} title="Remove from my list"><XIcon /></button>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
               );
@@ -701,7 +710,9 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
       ) : modal && modal.type === "folder-share" ? (
         <FolderShareModal folder={modal.node} onOpenDrop={onOpenDrop} onClose={() => setModal(null)} />
       ) : modal && modal.type === "share" ? (
-        <ShareModal modal={modal} onClose={() => setModal(null)} />
+        <ShareModal node={modal.node} onUploadLink={() => setModal({ type: "folder-share", node: modal.node })} onClose={() => setModal(null)} />
+      ) : modal && modal.type === "account" ? (
+        <AccountModal user={user} onLogout={onLogout} onClose={() => setModal(null)} />
       ) : modal && modal.type === "move" ? (
         <MoveModal
           modal={modal}
@@ -724,7 +735,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
             try {
               if (modal.type === "mkdir") await api.mkdir(cwd.id, val);
               if (modal.type === "rename") await api.rename(modal.node.id, val);
-              if (modal.type === "remove") await api.del(modal.node.id);
+              if (modal.type === "remove") await (modal.forever ? api.deleteForever(modal.node.id) : api.del(modal.node.id));
               refresh();
               setModal(null);
             } catch (e) {

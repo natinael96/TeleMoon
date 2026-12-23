@@ -199,7 +199,7 @@ class _FileSheetState extends State<FileSheet> {
     'uploading': 'storing the playable parts…',
   };
   static const _stopped = {
-    'none': 'This video is stored in pieces. Split it to get parts that play in Telegram too.',
+    'none': 'This video is stored in pieces. Split it to get parts that also play elsewhere.',
     'failed': 'Splitting did not finish. The original is safe.',
     'unavailable': 'Splitting is not available on the server. The original is safe.',
     'too_large': 'This video is larger than the server is set to split. The original is safe.',

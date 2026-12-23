@@ -6,6 +6,7 @@ import telegram from "telegram";
 import bigInt from "big-integer";
 import { cfg } from "./config.js";
 import { TgLink, User, setUserChannelAndBackfill, uid } from "./db.js";
+import { RESET_PREFIX, resetMessage } from "./password-reset.js";
 import { resolvePeer, setChannel, tg } from "./telegram.js";
 
 const { Api } = telegram;
@@ -20,8 +21,11 @@ const botRights = () => new Api.ChatAdminRights({ postMessages: true, editMessag
 const userRights = () =>
   new Api.ChatAdminRights({ postMessages: true, editMessages: true, deleteMessages: true, addAdmins: true });
 
-/** Starts connecting for a signed-in user. Returns the links that open the bot. */
-export async function startLink(userId) {
+/**
+ * Starts connecting for a signed-in user. Returns the links that open the bot.
+ * purpose "reset" only confirms whose Telegram this is, for people who connected before that was kept.
+ */
+export async function startLink(userId, purpose = "channel") {
   if (!tg.client) throw Object.assign(new Error(tg.error || "Telegram offline"), { status: 503 });
   if (tg.mode !== "bot" || !tg.botUsername) {
     throw Object.assign(new Error("This server has no Telegram bot to connect with"), { status: 409 });
@@ -29,7 +33,7 @@ export async function startLink(userId) {
   const code = crypto.randomBytes(24).toString("base64url");
   const expiresAt = new Date(Date.now() + TTL_MS);
   await TgLink.deleteMany({ user_id: userId });
-  await TgLink.create({ id: uid(), code_hash: hash(code), user_id: userId, expires_at: expiresAt, created_at: Date.now() });
+  await TgLink.create({ id: uid(), code_hash: hash(code), user_id: userId, purpose, expires_at: expiresAt, created_at: Date.now() });
   return {
     url: `https://t.me/${tg.botUsername}?start=${code}`,
     appUrl: `tg://resolve?domain=${tg.botUsername}&start=${code}`,
@@ -88,6 +92,7 @@ async function say(tgUid, message, buttons) {
 async function onText(tgUid, text) {
   const start = /^\/start(?:@\w+)?(?:\s+([\w-]+))?\s*$/.exec(String(text || ""));
   if (!start) return;
+  if (start[1]?.startsWith(RESET_PREFIX)) return say(tgUid, await resetMessage(start[1], tgUid));
   const link = start[1] ? await TgLink.findOne({ code_hash: hash(start[1]), expires_at: { $gt: new Date() } }).lean() : null;
   if (!link || (link.tg_uid && link.tg_uid !== String(tgUid))) {
     const home = cfg.publicUrl ? ` at ${cfg.publicUrl}` : "";
@@ -95,7 +100,12 @@ async function onText(tgUid, text) {
       ? `This link has expired or was already used. Open TeleMoon${home} and press "Connect Telegram" again.`
       : `Hi! I keep your TeleMoon files in your own Telegram channel. Sign in to TeleMoon${home} and press "Connect Telegram" to begin.`);
   }
-  if (link.state === "done") return say(tgUid, "Your channel is already connected. You can go back to TeleMoon.");
+  if (link.state === "done") return say(tgUid, "That is already done. You can go back to TeleMoon.");
+  if (link.purpose === "reset") {
+    const { handle } = await User.findOneAndUpdate({ id: link.user_id }, { $set: { tg_uid: String(tgUid) } }).lean();
+    await TgLink.updateOne({ id: link.id }, { $set: { tg_uid: String(tgUid), state: "done", error: null } });
+    return say(tgUid, `Done! If you ever forget the password of @${handle}, this Telegram account can reset it. You can go back to TeleMoon.`);
+  }
 
   await TgLink.updateOne({ id: link.id }, { $set: { tg_uid: String(tgUid), state: "started", error: null } });
   const user = await User.findOne({ id: link.user_id }, { handle: 1 }).lean();
@@ -193,6 +203,8 @@ async function onChannel(tgUid, channelId, { asked }) {
     }
     const { id, title } = await setChannel(channel, { updateDefault: !tg.channel });
     await setUserChannelAndBackfill(link.user_id, id);
+    // Also the account that may reset the password, unless one was chosen before.
+    await User.updateOne({ id: link.user_id, tg_uid: null }, { $set: { tg_uid: String(tgUid) } });
     await TgLink.updateOne({ id: link.id }, { $set: { state: "done", channel_id: id, channel_title: title } });
     await say(tgUid, `Done! Your files will be kept in "${title}". You can go back to TeleMoon now.`, new Api.ReplyKeyboardHide({}))
       .catch((e) => console.warn("[link] reply:", e.message)); // it is connected either way

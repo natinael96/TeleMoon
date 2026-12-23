@@ -498,7 +498,11 @@ input:-webkit-autofill:active {
 /* ---------- responsive ---------- */
 @media (max-width: 720px) {
   .topbar { flex-wrap: wrap; }
-  .searchbox { order: 3; max-width: none; width: 100%; }
+  .searchbox { order: 3; max-width: none; flex-basis: 100%; }
+  .top-actions { flex-wrap: wrap; margin-left: 0; gap: 8px; }
+  .top-actions .btn { white-space: nowrap; padding: 7px 12px; font-size: 0.85rem; }
+  .topbar { padding: 12px 14px; gap: 12px; }
+  .modal { padding: 10px; }
   .cards { grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); }
   .card-acts { opacity: 1; flex-wrap: wrap; }
   .connect-hero { padding: 22px 20px; }
@@ -536,3 +540,27 @@ input:-webkit-autofill:active {
 .tg-steps li.past::before { content: "✓"; }
 .tg-connect p { margin: 0; }
 .auth-card .btn-moon { justify-content: center; text-align: center; }
+
+/* Share and account windows */
+.modal-card.narrow { max-width: 560px; }
+.sheet { padding: 20px; overflow: auto; display: grid; gap: 24px; }
+.sheet section { display: grid; gap: 12px; }
+.sheet h3 { margin: 0; font-size: 0.95rem; }
+.sheet p { margin: 0; font-size: 0.88rem; }
+.sheet .err { color: var(--danger); }
+.sheet .btn { justify-self: start; white-space: nowrap; }
+.sheet input:not([type="hidden"]), .sheet select {
+  padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--ink-2); color: var(--text); font: inherit; font-size: 0.9rem; min-width: 0;
+}
+.field-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.field-row input { flex: 1 1 150px; }
+.line { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; }
+.line .grow { flex: 1; min-width: 0; display: grid; gap: 2px; overflow: hidden; }
+.sheet .line .link-text { border: 0; padding: 0; background: none; width: 100%; text-overflow: ellipsis; font-family: var(--mono); font-size: 0.8rem; }
+.act { font-size: 0.9rem; overflow-wrap: anywhere; }
+.act-name { color: var(--moon-deep); }
+.tabs { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted); font: inherit; font-size: 0.9rem; padding: 10px 12px; cursor: pointer; }
+.tabs button:hover { color: var(--text); }
+.tabs button.on { color: var(--text); border-bottom-color: var(--moon-deep); }
+.places { padding: 6px 12px 0; border: 0; }

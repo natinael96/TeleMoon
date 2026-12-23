@@ -7,9 +7,10 @@ import mongoose from "mongoose";
 import { cfg } from "./config.js";
 import { connectDB, pinLegacyChunks } from "./db.js";
 import { getDiskStats } from "./ffmpeg.js";
-import { api } from "./routes.js";
+import { api, shortLinks } from "./routes.js";
 import { initTelegram, tg } from "./telegram.js";
 import { startBackgroundJobs } from "./jobs.js";
+import { resumeImports } from "./channel-import.js";
 import { learnPublicUrl } from "./keepalive.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -93,6 +94,7 @@ function spawnWorkerProcess() {
   });
 
   app.use("/api", api);
+  app.use("/s", shortLinks);
 
   // Serve the built web app when web/dist exists (single-service deploy).
   const dist = path.resolve(__dirname, "../../web/dist");
@@ -119,7 +121,7 @@ function spawnWorkerProcess() {
   startBackgroundJobs();
   spawnWorkerProcess();
 
-  initTelegram().catch((e) => {
+  initTelegram().then(resumeImports).catch((e) => {
     tg.error = e.message;
     console.error("[tg] init failed:", e.message);
   });

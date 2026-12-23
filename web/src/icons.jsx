@@ -60,6 +60,7 @@ export const DownloadIcon = (p) => (
 export const TrashIcon = (p) => (
   <S {...p}><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0-.8 12a2 2 0 0 1-2 1.9H8.8a2 2 0 0 1-2-1.9L6 7" /></S>
 );
+export const RestoreIcon = (p) => (<S {...p}><path d="M4 5v5h5M4.6 10A8 8 0 1 1 4 14" /></S>);
 export const EditIcon = (p) => (
   <S {...p}><path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17z" /><path d="m13.5 6.5 3 3" /></S>
 );

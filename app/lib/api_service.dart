@@ -158,19 +158,26 @@ class ApiService {
   Future<Map<String, dynamic>> startTelegramLink() => _call('POST', '/tg/link', {});
   Future<Map<String, dynamic>> telegramLink() => _call('GET', '/tg/link');
 
-  Future<Map<String, dynamic>> _enter(String path, String rawHandle, String password, {String? inviteCode}) async {
-    final cleanHandle = rawHandle.trim().replaceFirst(RegExp(r'^@'), '').toLowerCase();
+  /// Asks for a password reset. The reply has the bot link and the secret that goes with the code.
+  Future<Map<String, dynamic>> forgotPassword(String rawHandle) => _call('POST', '/auth/forgot', {'handle': rawHandle.trim()});
+
+  Future<Map<String, dynamic>> resetPassword(String secret, String code, String password) =>
+      _signIn('/auth/reset', {'secret': secret, 'code': code, 'password': password});
+
+  Future<Map<String, dynamic>> _enter(String path, String rawHandle, String password, {String? inviteCode}) => _signIn(path, {
+        'handle': rawHandle.trim().replaceFirst(RegExp(r'^@'), '').toLowerCase(),
+        'password': password,
+        if (inviteCode != null && inviteCode.trim().isNotEmpty) 'inviteCode': inviteCode.trim(),
+      });
+
+  Future<Map<String, dynamic>> _signIn(String path, Map<String, dynamic> body) async {
     final endpoint = '$baseUrl$path';
     try {
       final res = await http
           .post(
             Uri.parse(endpoint),
             headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'handle': cleanHandle,
-              'password': password,
-              if (inviteCode != null && inviteCode.trim().isNotEmpty) 'inviteCode': inviteCode.trim(),
-            }),
+            body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 15));
 
@@ -658,6 +665,15 @@ class ApiService {
 
   Future<Map<String, dynamic>> createFolder(String parentId, String name) =>
       _call('POST', '/folders', {'parentId': parentId, 'name': name});
+
+  Future<Map<String, dynamic>> getShared() => _call('GET', '/shared');
+  Future<Map<String, dynamic>> getTrash() => _call('GET', '/trash');
+  Future<Map<String, dynamic>> restore(String id) => _call('POST', '/nodes/${Uri.encodeComponent(id)}/restore', {});
+  Future<Map<String, dynamic>> getPeople(String id) => _call('GET', '/nodes/${Uri.encodeComponent(id)}/sharing');
+  Future<Map<String, dynamic>> setPerson(String id, String handle, String role) =>
+      _call('PUT', '/nodes/${Uri.encodeComponent(id)}/people', {'handle': handle, 'role': role});
+  Future<Map<String, dynamic>> removePerson(String id, String handle) =>
+      _call('DELETE', '/nodes/${Uri.encodeComponent(id)}/people/${Uri.encodeComponent(handle)}');
 
   /// Playable parts of a video too large for one Telegram message.
   Future<Map<String, dynamic>> getSegments(String fileId) =>

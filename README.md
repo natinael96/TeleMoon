@@ -1,6 +1,6 @@
 # 🌙 TeleMoon
 
-A Google-Drive-style web app whose storage backend is a **private Telegram channel**. Files of any size are split into pieces that fit Telegram (1.5 GB by default), each stored as one channel message; large videos also get parts that play in Telegram itself; TeleMoon keeps the folder tree, reassembles parts on download (with HTTP Range support, so video seeking works), and auto-indexes files your friends drop directly into the channel.
+A Google-Drive-style web app whose storage backend is a **private Telegram channel**. Files of any size are split into pieces that fit Telegram (1.5 GB by default), each stored as one channel message; large videos also get playable parts; TeleMoon keeps the folder tree, reassembles parts on download (with HTTP Range support, so video seeking works), and auto-indexes files your friends drop directly into the channel.
 
 Talks **MTProto** (GramJS) — not the Bot HTTP API, which caps transfers at 20/50 MB.
 
@@ -34,6 +34,7 @@ Telegram Premium accounts can send 4 GB per message. Run `npm run login`, paste 
 
 - "Unlimited" is Telegram's current policy, not a contract. Personal-scale use has been fine for years; industrial abuse gets accounts flagged. **Keep a second copy of anything you can't lose** — and losing your MongoDB database loses the map of which messages form which files (the bytes stay in Telegram, but reassembly becomes manual).
 - Throughput is Telegram-DC bound: typically 5–20 MB/s per transfer.
+- Set `ENCRYPTION_KEY` to encrypt new files before they reach Telegram, and **keep a copy of the key**: without it those files are lost.
 - Deleting files moves them to Trash and soft-deletes them; permanent purging via Blob GC or `/api/v1/files/:id` removes Telegram channel messages too.
 
 Architecture, API surface, invariants, and roadmap: see [CLAUDE.md](CLAUDE.md). Uploading from your own code: [docs/UPLOADS.md](docs/UPLOADS.md), with the full reference in [docs/API_V1.md](docs/API_V1.md).
