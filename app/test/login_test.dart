@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
@@ -21,8 +22,12 @@ void main() {
     GoogleFonts.config.allowRuntimeFetching = false;
   });
 
+  const vault = FlutterSecureStorage();
+  Future<String?> plain() async => (await SharedPreferences.getInstance()).getString('auth_token');
+
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
     seen.clear();
     api.onSessionExpired = null;
     await api.clearToken();
@@ -67,7 +72,8 @@ void main() {
     expect(jsonDecode(seen.first.body), {'handle': 'luna', 'password': 'secret1'});
     expect(find.byType(DriveScreen), findsOneWidget);
     expect(find.text('Upload'), findsOneWidget);
-    expect((await SharedPreferences.getInstance()).getString('auth_token'), 'tok');
+    expect(await vault.read(key: 'auth_token'), 'tok');
+    expect(await plain(), isNull, reason: 'never readable in the settings');
     expect(api.handle, 'luna');
   });
 
@@ -144,12 +150,12 @@ void main() {
     });
     expect(find.byType(AuthScreen), findsOneWidget);
     expect(find.textContaining('Your session has ended'), findsOneWidget);
-    expect((await SharedPreferences.getInstance()).getString('auth_token'), isNull);
+    expect(await vault.read(key: 'auth_token'), isNull);
   });
 
   test('the saved session survives a restart, also without internet', () async {
+    FlutterSecureStorage.setMockInitialValues({'auth_token': 'tok'});
     SharedPreferences.setMockInitialValues({
-      'auth_token': 'tok',
       'auth_user': jsonEncode({'handle': 'luna', 'channel_id': '-1001'}),
     });
     await serve((_) => throw http.ClientException('offline'), () async {
@@ -158,6 +164,16 @@ void main() {
     });
     expect(api.isAuthenticated, isTrue);
     expect(api.hasChannel, isTrue);
+  });
+
+  test('a session saved in plain text by an older version is moved, once', () async {
+    SharedPreferences.setMockInitialValues({'auth_token': 'old-tok'});
+    await serve((_) => throw http.ClientException('offline'), api.init);
+    expect(api.token, 'old-tok');
+    expect(await plain(), isNull);
+    expect(await vault.read(key: 'auth_token'), 'old-tok');
+    await serve((_) => throw http.ClientException('offline'), api.init);
+    expect(api.token, 'old-tok');
   });
 
   test('an expired saved session is dropped at start', () async {
