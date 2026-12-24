@@ -8,10 +8,11 @@ import ShareModal from "./ShareModal.jsx";
 import AccountModal from "./AccountModal.jsx";
 import ApiKeysModal from "./ApiKeysModal.jsx";
 import HostCheckModal from "./HostCheckModal.jsx";
+import ContextMenu from "./ContextMenu.jsx";
 import {
   Crescent, MoonProgress, iconFor, UploadIcon, PlusIcon, SearchIcon,
   DownloadIcon, TrashIcon, EditIcon, XIcon, ChevR, ShareIcon,
-  SyncIcon, RestoreIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon, KeyIcon, ServerIcon,
+  RestoreIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon, KeyIcon, ServerIcon,
 } from "./icons.jsx";
 
 const fmtBytes = (n) => {
@@ -168,29 +169,6 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
   const [searching, setSearching] = useState(false);
   const [organizing, setOrganizing] = useState(false);
   const [toastMessage, setToastMessage] = useState("");
-  const [trackedIds, setTrackedIds] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem("telemoon_tracked_ids") || "[]");
-    } catch (_) {
-      return [];
-    }
-  });
-
-  const toggleTrack = (id, name) => {
-    setTrackedIds((prev) => {
-      const isTracked = prev.includes(id);
-      const next = isTracked ? prev.filter((x) => x !== id) : [...prev, id];
-      try {
-        localStorage.setItem("telemoon_tracked_ids", JSON.stringify(next));
-      } catch (_) {}
-      setToastMessage(
-        isTracked
-          ? `Untracked "${name || 'item'}" (excluded from sync)`
-          : `✓ Now tracking "${name || 'item'}" for sync`
-      );
-      return next;
-    });
-  };
   const [uploads, setUploads] = useState([]); // {key,name,pct,part,parts,status,handle}
   const [preview, setPreview] = useState(null);
   const [segment, setSegment] = useState(null); // playable part shown instead of the whole video
@@ -451,6 +429,42 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
     try { await api.move(id, folder.id); refresh(); } catch (ex) { setToastMessage(`Move failed: ${ex.message}`); }
   }
 
+  const inTrash = cwd.id === "trash" && !searching;
+  /** Everything this person can do with one item: the buttons on its card and its right-click menu. */
+  function actionsFor(n) {
+    if (inTrash) {
+      return [
+        { id: "restore", label: "Restore", icon: RestoreIcon, run: () => quietly(() => api.restore(n.id), `Restored “${n.name}”`) },
+        { id: "forever", label: "Delete for good", icon: TrashIcon, danger: true, run: () => remove(n, true) },
+      ];
+    }
+    const own = mine || searching, change = canEdit || searching;
+    return [
+      own && { id: "share", label: "Share", icon: ShareIcon, run: () => setModal({ type: "share", node: n }) },
+      change && { id: "move", label: "Move to folder", icon: MoveIcon, run: () => setModal({ type: "move", node: n, guest: !own }) },
+      { id: "download", label: n.type === "folder" ? "Download as zip" : "Download", icon: DownloadIcon, busy: downloadingId === n.id, run: () => handleDownload(null, n) },
+      change && { id: "rename", label: "Rename", icon: EditIcon, run: () => rename(n) },
+      change && { id: "trash", label: "Move to trash", icon: TrashIcon, danger: true, run: () => remove(n) },
+      cwd.id === "shared" && !searching && { id: "leave", label: "Remove from my list", icon: XIcon, run: () => quietly(() => api.leaveShared(n.id), `“${n.name}” is off your list`) },
+    ].filter(Boolean);
+  }
+  const openAction = (n) => ({ id: "open", label: "Open", icon: iconFor(n), run: () => open(n) });
+  const [menu, setMenu] = useState(null); // {x, y, items}
+  const closeMenu = useCallback(() => setMenu(null), []);
+  function showMenu(e, items) {
+    if (!items.length) return;
+    e.preventDefault(); e.stopPropagation();
+    // The menu key has no pointer position, so use the card itself.
+    const r = e.currentTarget.getBoundingClientRect();
+    setMenu({ x: e.clientX || r.left + 24, y: e.clientY || r.top + 24, items });
+  }
+  const placeActions = [
+    { id: "mkdir", label: "New folder", icon: PlusIcon, run: mkdir },
+    { id: "files", label: "Upload files", icon: UploadIcon, run: () => fileInput.current.click() },
+    { id: "folder", label: "Upload a folder", icon: UploadIcon, run: () => folderInput.current.click() },
+    mine && { id: "drop", label: "Get an upload link", icon: SendIcon, run: () => setModal({ type: "folder-share", node: cwd }) },
+  ].filter(Boolean);
+
   const previewable = (n) =>
     /^image\/|^video\/|^audio\/|^application\/pdf$/.test(n.mime || "");
 
@@ -526,26 +540,6 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
         {!searching && !mine && !listing && <span className="dim mono" style={{ marginLeft: "auto" }}>{access.role === "editor" ? "you can edit" : "view only"}</span>}
         {!searching && mine && (
           <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10 }}>
-            <button
-              className="ghost"
-              style={{
-                fontSize: "0.84rem",
-                color: trackedIds.includes(cwd.id) ? "var(--moon)" : "var(--muted)",
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                padding: "4px 12px",
-                borderRadius: "999px",
-                border: `1px solid ${trackedIds.includes(cwd.id) ? "var(--moon-deep)" : "var(--line)"}`,
-                background: trackedIds.includes(cwd.id) ? "var(--panel-2)" : "transparent",
-                fontWeight: trackedIds.includes(cwd.id) ? 600 : 400
-              }}
-              onClick={() => toggleTrack(cwd.id, cwd.name)}
-              title={trackedIds.includes(cwd.id) ? "This folder is tracked for sync (click to untrack)" : "Track this folder for sync"}
-            >
-              <SyncIcon style={{ width: 14, height: 14 }} />
-              {trackedIds.includes(cwd.id) ? "✓ Tracked for sync" : "+ Track this folder"}
-            </button>
             {items.some((i) => i.type === "file") && (
               <button
                 className="ghost"
@@ -568,7 +562,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
         </div>
       )}
 
-      <main className="content">
+      <main className="content" onContextMenu={(e) => canEdit && !searching && showMenu(e, placeActions)}>
         {loading && <div className="empty">Reading the sky…</div>}
         {!loading && error && <div className="empty err">{error}</div>}
         {!loading && !error && items.length === 0 && (
@@ -588,7 +582,8 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
                   onDragOver={(e) => { if (n.type === "folder" && !isOsDrag(e)) e.preventDefault(); }}
                   onDrop={(e) => n.type === "folder" && dropOnFolder(e, n)}
                   onClick={() => open(n)}
-                  onKeyDown={(e) => e.key === "Enter" && open(n)}>
+                  onContextMenu={(e) => showMenu(e, inTrash ? actionsFor(n) : [openAction(n), ...actionsFor(n)])}
+                  onKeyDown={(e) => e.key === "Enter" && e.target === e.currentTarget && open(n)}>
                   <div className="card-ico">
                     {n.type === "file" && cwd.id !== "trash" && n.mime?.startsWith("image/") && n.size < 5 * 1024 * 1024 ? (
                       <img src={api.fileUrl(n.id)} alt={n.name} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '4px' }} />
@@ -599,52 +594,16 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
                   <div className="card-name" title={n.name}>{n.name}</div>
                   <div className="card-meta mono dim" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <span>{n.type === "file" ? `${fmtBytes(n.size)} · ` : ""}{n.owner ? `@${n.owner} · ${n.role === "editor" ? "can edit" : "view"}` : fmtDate(n.deleted_at || n.updated_at)}</span>
-                    {trackedIds.includes(n.id) && <span className="badge-tracked">TRACKED</span>}
                   </div>
                   <div className="card-acts" onClick={(e) => e.stopPropagation()} onDragStart={(e) => e.stopPropagation()}>
-                    {cwd.id === "trash" && !searching ? (
-                      <>
-                        <button className="ghost" onClick={() => quietly(() => api.restore(n.id), `Restored “${n.name}”`)} title="Restore"><RestoreIcon /></button>
-                        <button className="ghost danger" onClick={() => remove(n, true)} title="Delete for good"><TrashIcon /></button>
-                      </>
-                    ) : (
-                      <>
-                        {(mine || searching) && (
-                          <>
-                            <button
-                              className="ghost"
-                              style={{ color: trackedIds.includes(n.id) ? "var(--moon)" : undefined }}
-                              onClick={() => toggleTrack(n.id, n.name)}
-                              title={trackedIds.includes(n.id) ? "Tracked for sync (click to untrack)" : "Track for sync"}
-                            >
-                              <SyncIcon />
-                            </button>
-                            <button className="ghost" onClick={() => setModal({ type: "share", node: n })} title="Share"><ShareIcon /></button>
-                          </>
-                        )}
-                        {(canEdit || searching) && (
-                          <button className="ghost" onClick={() => setModal({ type: "move", node: n, guest: !mine && !searching })} title="Move to folder"><MoveIcon /></button>
-                        )}
-                        <button
-                          type="button"
-                          className="ghost"
-                          title={downloadingId === n.id ? "Downloading…" : "Download"}
-                          disabled={downloadingId === n.id}
-                          onClick={(e) => handleDownload(e, n)}
-                        >
-                          <DownloadIcon className={downloadingId === n.id ? "spin" : ""} />
+                    {actionsFor(n).map((a) => {
+                      const Act = a.icon;
+                      return (
+                        <button key={a.id} type="button" className={`ghost ${a.danger ? "danger" : ""}`} title={a.label} aria-label={a.label} disabled={a.busy} onClick={a.run}>
+                          <Act className={a.busy ? "spin" : ""} />
                         </button>
-                        {(canEdit || searching) && (
-                          <>
-                            <button className="ghost" onClick={() => rename(n)} title="Rename"><EditIcon /></button>
-                            <button className="ghost danger" onClick={() => remove(n)} title="Move to trash"><TrashIcon /></button>
-                          </>
-                        )}
-                        {cwd.id === "shared" && !searching && (
-                          <button className="ghost" onClick={() => quietly(() => api.leaveShared(n.id), `“${n.name}” is off your list`)} title="Remove from my list"><XIcon /></button>
-                        )}
-                      </>
-                    )}
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -786,6 +745,8 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
           </div>
         </div>
       )}
+
+      {menu && <ContextMenu {...menu} onClose={closeMenu} />}
 
       {dragOver && (
         <div className="dropveil"><Crescent /><p>Release to upload into “{cwd.name}”</p></div>

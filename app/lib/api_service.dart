@@ -666,6 +666,15 @@ class ApiService {
   Future<Map<String, dynamic>> createFolder(String parentId, String name) =>
       _call('POST', '/folders', {'parentId': parentId, 'name': name});
 
+  Future<void> renameNode(String id, String name) => _call('PATCH', '/nodes/${Uri.encodeComponent(id)}', {'name': name});
+  Future<void> trashNode(String id) => _call('DELETE', '/nodes/${Uri.encodeComponent(id)}');
+
+  /// A new address anyone can open without an account.
+  Future<String> createLink(String id) async {
+    final link = (await _call('POST', '/nodes/${Uri.encodeComponent(id)}/share', {}))['link'] as Map;
+    return Uri.parse(baseUrl).resolve('/s/${link['code']}').toString();
+  }
+
   Future<Map<String, dynamic>> getShared() => _call('GET', '/shared');
   Future<Map<String, dynamic>> getTrash() => _call('GET', '/trash');
   Future<Map<String, dynamic>> restore(String id) => _call('POST', '/nodes/${Uri.encodeComponent(id)}/restore', {});

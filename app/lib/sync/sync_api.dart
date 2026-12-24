@@ -136,7 +136,9 @@ class SyncApiClient {
     int? baseVersion,
     String? replaceNodeId,
     void Function(int bytesSent, int totalBytes)? onProgress,
+    void Function(int saved)? onSaved,
     bool Function()? isCancelled,
+    bool Function()? shouldPause,
   }) async {
     final declared = hash ?? await hashFile(file.path);
     return resumableUpload(
@@ -154,7 +156,11 @@ class SyncApiClient {
         'baseVersion': baseVersion,
       },
       onProgress: onProgress,
+      onSaved: onSaved,
       isCancelled: isCancelled,
+      shouldPause: shouldPause,
+      // Another folder was tracked, or the user paused: a long video must not start over for that.
+      keepWhenCancelled: true,
     );
   }
 
@@ -165,6 +171,7 @@ class SyncApiClient {
     required Directory tempDir,
     String? expectedHash,
     int? expectedSize,
+    void Function(int got)? onProgress,
     bool Function()? isCancelled,
   }) async {
     await tempDir.create(recursive: true);
@@ -177,10 +184,12 @@ class SyncApiClient {
         throw SyncApiException.from(await http.Response.fromStream(response), 'Download');
       }
       final sink = temp.openWrite();
+      var got = 0;
       try {
         // addStream waits for the disk, so a fast network cannot fill the memory.
         await sink.addStream(response.stream.timeout(const Duration(minutes: 2)).map((c) {
           if (isCancelled?.call() ?? false) throw const UploadCancelled();
+          onProgress?.call(got += c.length);
           return c;
         }));
       } finally {

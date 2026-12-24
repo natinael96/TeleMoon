@@ -56,7 +56,7 @@ Future<bool> trackDeviceFolder(BuildContext context, {
     final linked = engine.linkedFolders.keys.any((l) => l.toLowerCase() == name.toLowerCase());
     final existing = linked ? null : folders[name.toLowerCase()];
     if (!context.mounted) return false;
-    const both = 'It stays where it is and is kept the same in both places while TeleMoon is open: '
+    final both = 'It stays where it is and is kept the same in both places while TeleMoon is ${Platform.isWindows ? 'running' : 'open'}: '
         'files you add, change or delete in one place change in the other too.';
     final choice = await _ask(
       context,

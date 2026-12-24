@@ -17,18 +17,9 @@ class UploadItem {
 
   /// Bytes in Telegram, while the server is catching up; null while we are sending.
   int? saved;
-  final _samples = <(DateTime, int)>[];
+  final _meter = SpeedMeter();
 
-  void _measure(int bytes) {
-    final t = DateTime.now();
-    _samples.add((t, bytes));
-    while (_samples.length > 2 && t.difference(_samples.first.$1) > const Duration(seconds: 20)) {
-      _samples.removeAt(0);
-    }
-    final (since, before) = _samples.first;
-    final ms = t.difference(since).inMilliseconds;
-    speed = ms < 1000 || bytes < before ? 0 : (bytes - before) * 1000 / ms;
-  }
+  void _measure(int bytes) => speed = _meter.add(bytes);
 
   String? error;
   bool cancelled = false;
@@ -94,7 +85,7 @@ class UploadQueue extends ChangeNotifier {
       ..state = UploadState.sending
       ..sent = null
       ..saved = null
-      .._samples.clear();
+      .._meter.reset();
     notifyListeners();
     var told = DateTime(0);
     try {
@@ -107,7 +98,7 @@ class UploadQueue extends ChangeNotifier {
           final now = DateTime.now();
           if (sent < total && now.difference(told) < const Duration(milliseconds: 250)) return;
           told = now;
-          if (item.saved != null) item._samples.clear(); // do not count the pause as slowness
+          if (item.saved != null) item._meter.reset(); // do not count the pause as slowness
           item
             ..progress = total == 0 ? 1 : sent / total
             ..sent = sent
@@ -119,7 +110,7 @@ class UploadQueue extends ChangeNotifier {
           notifyListeners();
         },
         onSaved: (saved) {
-          if (item.saved == null) item._samples.clear();
+          if (item.saved == null) item._meter.reset();
           item
             ..saved = saved
             .._measure(saved);
