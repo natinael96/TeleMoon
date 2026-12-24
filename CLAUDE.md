@@ -18,6 +18,8 @@ Browser (React/Vite, web/) ── JSON /api ──► Express (server/src)
 - `server/src/access.js` who may do what (owner / editor / viewer), people and "Shared with me". `crypt.js` encryption of Telegram messages. `password-reset.js` reset through the bot. `channel-import.js` finds files that were in the channel before TeleMoon. `activity.js` who did what.
 - `web/src/ShareModal.jsx` people + links. `AccountModal.jsx` security, activity, old files. `ForgotPassword.jsx`. App: `widgets/shared_and_trash.dart`, `widgets/forgot_password.dart`.
 - `server/test/app-server.js` the real API with an in-memory Telegram; `npm run test:app` runs all app tests against it.
+- `docs/CONNECT_AN_APP.md` for apps that store their files here (Senay SMM), with `docs/examples/telemoon-server.ts` and `telemoon-browser.ts` to copy. The API tests import those two files, so keep them free of dependencies and of TypeScript that Node cannot strip.
+- `CHANGELOG.md` what each release brings, for people.
 - `docs/UPLOADS.md` how uploads work, web and API, with a runnable example. `docs/API_V1.md` API reference.
 - `design-principle.md` (repo root) is the design source of truth — check every UI change against it.
 
@@ -110,7 +112,7 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 - 2026-12-23 A refused session leads back to login, and changing server drops the session.
 - 2026-12-23 Sign-up is its own labelled button on web and app (`/auth/signup`, `/auth/login`); people did not understand the single door. `/auth/enter` stays for older apps.
 - 2026-12-23 "Connect Telegram": the bot shows a channel button (`KeyboardButtonRequestPeer`) and Telegram makes the bot admin of the picked channel. `t.me/<bot>?startchannel` is the fallback for clients without that button.
-- 2026-12-23 `release-app.yml` publishes version 1.1.<run> for every push to main that touches `app/`. The app looks at the newest release at start, every 3 h and on resume. Windows swaps its own files and restarts; Android opens the system installer. Android needs the signing secrets (see app/README.md).
+- 2026-12-23 `release-app.yml` publishes version 1.2.<run> (1.1 until 2026-12-24) for every push to main that touches `app/`. The app looks at the newest release at start, every 3 h and on resume. Windows swaps its own files and restarts; Android opens the system installer. Android needs the signing secrets (see app/README.md).
 - 2026-12-23 Faster uploads: 8 pieces in parallel to Telegram (GramJS sends one per round trip by default), 1–4 parts in parallel from clients depending on how quick parts are, request timeout 30 min. The app skips the whole-file hash above 1 GB. Status has `savedBytes` (includes the message being sent).
 - 2026-12-24 At start, `pinLegacyChunks` writes the default channel onto old chunks of people without their own channel, so connecting one later cannot orphan them. Items with `owner_id: null` (very old, shared by everyone) are no longer listed; `check-duplicate-blobs.js` counts them.
 - 2026-12-24 Sharing with people: viewer or editor on a folder, viewer on a file (`grants`). The old "zip link" carried the owner's own token; folder links are now real share links.
@@ -121,6 +123,11 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 - 2026-12-24 Sync: small files go first, and a long upload steps aside every 2 minutes (`uploadTurn`) so new files are not stuck behind it. Pausing, tracking another folder or closing the app keeps the parts already sent (`UploadPaused`, `keepWhenCancelled`); only pressing X on an upload throws them away.
 - 2026-12-24 On Windows, closing the window leaves TeleMoon running at the clock when signed in; Quit is in that icon's menu. A second start brings the first window back (mutex), because two would sync the same folder. "Start with Windows" is off by default.
 - 2026-12-24 Removed "Track for sync" from the website: it only saved a note in the browser. A website cannot sync folders; the app does.
+
+- 2026-12-24 API keys: new scope `read` (included in `create_share`, which could already get at the content through a link). `share.postingUrl` (`/api/share/:id/posting/…`) is one fixed address that turns into the posting copy once it exists, because apps save a single link right after the upload. Webhooks are also signed with the hash of the API key, since only the operator knows `WEBHOOK_SECRET`.
+- 2026-12-24 Posting copies keep vertical videos at 1080×1920; they used to be shrunk to 608×1080.
+- 2026-12-24 Android application id is `com.ethiodeploy.telemoon` (was `com.example.app`, never released). It can never change after the first Android release.
+- 2026-12-24 Staying on Mongoose 8 for now. The open alerts for its MongoDB driver need control of our DNS, or features we do not use (`timeoutMS`, OIDC). A `mongodb://` address avoids the first one; Mongoose 9 fixes all.
 
 ## Roadmap
 

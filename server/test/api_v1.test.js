@@ -44,6 +44,8 @@ const { cleanupAbandonedUploadSessions } = await import("../src/v1.js");
 const { processSingleVideoJob } = await import("../src/worker.js");
 const { checkBinaries } = await import("../src/ffmpeg.js");
 const { tg } = await import("../src/telegram.js");
+const { teleMoon } = await import("../../docs/examples/telemoon-server.ts");
+const { uploadToTeleMoon, cancelTeleMoonUpload } = await import("../../docs/examples/telemoon-browser.ts");
 
 console.log("Running TeleMoon API v1, Upload Sessions, Share, Host-Check & Video Worker tests...");
 
@@ -576,6 +578,99 @@ try {
   assert.equal(delRes.status, 200);
   assert.ok(deletedTgMsgIds.includes(orphanMsgId), "Cancelled session deletes posted Telegram messages");
   assert.equal(storedTgMessages.has(orphanMsgId), false);
+
+  // 12. What apps such as Senay SMM do, with the client code from docs/examples
+  resetRateLimitsForTests();
+  const origin = baseUrl.replace("/api", "");
+  const smmKey = (await req("POST", "/api-keys", { name: "SMM app", rootFolderPath: "SMM app" }, { Authorization: `Bearer ${adminToken}` })).data;
+  assert.deepEqual(smmKey.apiKey.scopes, ["upload", "read", "create_share"]);
+  const sdk = teleMoon({ url: `${origin}/`, key: smmKey.rawKey });
+  const me = await sdk.check();
+  assert.deepEqual(me.storage, { online: true, channelConnected: true });
+  assert.equal(me.limits.bytesLeftToday, cfg.apiKeyMaxBytesPerDay);
+  assert.ok(!JSON.stringify(me).includes(smmKey.rawKey));
+  await assert.rejects(teleMoon({ url: origin, key: "tm_live_wrong" }).check(), (e) => e.status === 401);
+
+  // Upload from a browser on an allowed site. The connection drops once and the server hiccups once.
+  const photo = crypto.randomBytes(2 * 1024 * 1024 + 321);
+  const ticket = await sdk.startUpload({ name: "ኬክ 1.jpg", size: photo.length, folderPath: "client-42/ታህሳስ" });
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  let puts = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    if (init.method === "PUT") {
+      puts++;
+      if (puts === 1) throw new TypeError("network down");
+      if (puts === 3) return Response.json({ error: "busy" }, { status: 503 });
+    }
+    return realFetch(url, { ...init, headers: { ...init.headers, Origin: "https://smm.allowed.test" } });
+  };
+  try {
+    await uploadToTeleMoon(origin, new globalThis.Blob([photo]), ticket, { onProgress: (p) => seen.push(p) });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.equal(ticket.totalParts, 3);
+  assert.equal(puts, 5, "only the two failed parts were sent again");
+  assert.equal(seen.at(-1), 1);
+  assert.deepEqual(seen, [...seen].sort((a, b) => a - b));
+  const stored = await sdk.upload(ticket.sessionId);
+  assert.equal(stored.status, "completed");
+  assert.equal(stored.file.sha256, sha256Hex(photo));
+  assert.equal(stored.share.postingUrl, stored.share.url, "only videos get a separate copy");
+  assert.equal(stored.share.expiresAt, null);
+  const opened = await fetch(stored.share.postingUrl);
+  assert.equal(opened.headers.get("content-type"), "image/jpeg");
+  assert.ok(Buffer.from(await opened.arrayBuffer()).equals(photo));
+
+  // Reading with the key, without a link
+  const smmFile = stored.file.id;
+  assert.ok(Buffer.from(await (await sdk.download(smmFile)).arrayBuffer()).equals(photo));
+  const piece = await sdk.download(smmFile, "bytes=5-14");
+  assert.equal(piece.status, 206);
+  assert.ok(Buffer.from(await piece.arrayBuffer()).equals(photo.subarray(5, 15)));
+  assert.equal((await req("GET", `/v1/files/${smmFile}/content`)).status, 401);
+  const keyWith = async (scopes, rootFolderPath = "SMM app") =>
+    ({ "X-API-Key": (await req("POST", "/api-keys", { name: scopes.join(), scopes, rootFolderPath }, { Authorization: `Bearer ${adminToken}` })).data.rawKey });
+  assert.equal((await req("GET", `/v1/files/${smmFile}/content`, null, await keyWith(["read"], "Other app"))).status, 403, "another key's folder");
+  assert.equal((await req("GET", `/v1/files/${smmFile}/content`, null, await keyWith(["upload"]))).status, 403);
+  assert.equal((await req("GET", `/v1/files/${smmFile}/content`, null, await keyWith(["read"]))).status, 200);
+  assert.equal((await req("DELETE", `/v1/files/${smmFile}`, null, await keyWith(["read"]))).status, 403);
+  assert.equal((await req("GET", `/v1/files/${smmFile}/content`, null, await keyWith(["create_share"]))).status, 200);
+
+  // Looking at a folder that does not exist does not make it
+  const smmHdr = { Authorization: `Bearer ${smmKey.rawKey}` };
+  const nowhere = await req("GET", "/v1/files?folderPath=client-99/2027", null, smmHdr);
+  assert.equal(nowhere.status, 200);
+  assert.deepEqual([nowhere.data.folderId, nowhere.data.files], [null, []]);
+  assert.equal(await Node.countDocuments({ owner_id: adminUserId, name: "client-99" }), 0);
+
+  // A refused one-request upload stores nothing, and folder names may be in any language
+  for (const wrong of [{ "X-Share-Expires-In": "soon" }, { "X-Callback-Url": "http://127.0.0.1/x" }]) {
+    const before = nextMsgId;
+    const refused = await req("POST", "/v1/upload", Buffer.from("abc"), { ...smmHdr, "X-File-Name": "refused.txt", ...wrong });
+    assert.equal(refused.status, 400);
+    assert.equal(nextMsgId, before, "nothing was sent to Telegram");
+  }
+  assert.equal(await Node.countDocuments({ owner_id: adminUserId, name: "refused.txt" }), 0);
+  const amharic = await req("POST", "/v1/upload", Buffer.from("abc"), {
+    ...smmHdr, "X-File-Name": encodeURIComponent("ማስታወሻ.txt"), "X-Folder-Path": encodeURIComponent("client-42/ታህሳስ"),
+  });
+  assert.equal(amharic.status, 201);
+  const listed = await req("GET", `/v1/files?folderPath=${encodeURIComponent("client-42/ታህሳስ")}`, null, smmHdr);
+  assert.deepEqual(listed.data.files.map((f) => f.name).sort(), ["ኬክ 1.jpg", "ማስታወሻ.txt"].sort());
+
+  // Cancel, replace a link, delete twice
+  const dropped = await sdk.startUpload({ name: "never.jpg", size: 10 });
+  await cancelTeleMoonUpload(origin, dropped);
+  assert.equal((await sdk.upload(dropped.sessionId)).status, "aborted");
+  const { share: fresh } = await sdk.share(smmFile, { replaceExisting: true, expiresInSec: 3600 });
+  assert.ok(fresh.expiresAt > Date.now());
+  assert.equal((await fetch(stored.share.postingUrl)).status, 404);
+  assert.equal((await fetch(fresh.postingUrl)).status, 200);
+  await sdk.remove(smmFile);
+  await sdk.remove(smmFile);
+  assert.equal((await fetch(fresh.postingUrl)).status, 404);
 
   resetRateLimitsForTests();
   console.log("All TeleMoon API v1, Upload Sessions, Share, Host-Check & Video Worker tests PASSED!");

@@ -19,7 +19,7 @@ npm run test:app           # from the repo root: the same tests plus live ones a
 ```bash
 PORT=8123 node server/test/app-server.js                 # from the repo root, keep it running
 adb reverse tcp:8123 tcp:8123
-adb shell appops set com.example.app MANAGE_EXTERNAL_STORAGE allow   # once the app is installed
+adb shell appops set com.ethiodeploy.telemoon MANAGE_EXTERNAL_STORAGE allow   # once the app is installed
 flutter test integration_test/device_test.dart --dart-define=TELEMOON_TEST_API=http://127.0.0.1:8123/api
 ```
 
@@ -38,6 +38,17 @@ Android only accepts an update signed with the same key as the installed app. Ke
 | `ANDROID_KEYSTORE_BASE64` | the keystore file, base64-encoded |
 | `ANDROID_KEYSTORE_PASSWORD` | its password (used for the key too) |
 | `ANDROID_KEY_ALIAS` | the key's name in it |
+
+To make the key once and hand it to GitHub (in Git Bash, from a folder outside the repo; `keytool` comes with Java):
+
+```bash
+keytool -genkeypair -v -keystore telemoon.keystore -alias telemoon -keyalg RSA -keysize 4096 -validity 10000
+base64 -w0 telemoon.keystore | gh secret set ANDROID_KEYSTORE_BASE64 -R eyuelkebede20/TeleMoon
+gh secret set ANDROID_KEYSTORE_PASSWORD -R eyuelkebede20/TeleMoon     # asks for the password
+gh secret set ANDROID_KEY_ALIAS -R eyuelkebede20/TeleMoon --body telemoon
+```
+
+Then copy `telemoon.keystore` and its password to two safe places.
 
 For signed builds on your own PC, put the same values in `app/android/key.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). Git ignores that file.
 

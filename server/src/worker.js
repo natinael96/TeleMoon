@@ -124,11 +124,29 @@ export function sanitizeJobError(errMsg) {
     .slice(0, 280);
 }
 
-async function deliverVideoWebhook(job, payload) {
+/** Would Instagram or TikTok refuse this video as it is? */
+export function needsPostingCopy(name, size, probe, maxBytes = cfg.postingCopyMaxBytes) {
+  return (
+    size > maxBytes ||
+    probe.width > 1920 ||
+    probe.height > 1920 ||
+    probe.videoCodec !== "h264" ||
+    Boolean(probe.audioCodec && probe.audioCodec !== "aac") ||
+    !/\.(mp4|m4v|mov)$/i.test(name)
+  );
+}
+
+export async function deliverVideoWebhook(job, payload) {
   if (!job?.callback_url) return;
   try {
     const body = JSON.stringify(payload);
     const headers = { "Content-Type": "application/json", "X-TeleMoon-Event": "video.processed" };
+    // Signed with the SHA-256 of the API key, which only the key's holder and this server know.
+    const key = job.api_key_id ? await ApiKey.findOne({ id: job.api_key_id }, { key_hash: 1 }).lean() : null;
+    if (key) {
+      headers["X-TeleMoon-Key-Signature"] =
+        "sha256=" + crypto.createHmac("sha256", key.key_hash).update(body).digest("hex");
+    }
     if (cfg.webhookSecret) {
       headers["X-TeleMoon-Signature"] =
         "sha256=" + crypto.createHmac("sha256", cfg.webhookSecret).update(body).digest("hex");
@@ -437,12 +455,7 @@ export async function processSingleVideoJob(job, deps = {}) {
 
     // 3. Optional SMM Posting Copy (<=300MB 1080p H.264/AAC MP4)
     let postingCopyMeta = job.posting_copy?.file_id ? job.posting_copy : null;
-    const needsAutoPostingCopy =
-      job.source_size > postingCopyMaxBytes ||
-      probe.width > 1920 ||
-      probe.height > 1920 ||
-      probe.videoCodec !== "h264" ||
-      (probe.audioCodec && probe.audioCodec !== "aac");
+    const needsAutoPostingCopy = needsPostingCopy(node.name, job.source_size, probe, postingCopyMaxBytes);
     const shouldBuildPostingCopy =
       !postingCopyMeta &&
       !deps.skipAutoPostingCopy &&

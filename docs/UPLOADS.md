@@ -36,6 +36,8 @@ This stores large videos about twice. The worker needs ffmpeg and free disk of 2
 
 ## Uploading with the API
 
+Connecting a whole app? [Use TeleMoon as the file storage of your app](CONNECT_AN_APP.md) has client code to copy.
+
 Create a key in the web app under **API Keys**, and send it as `Authorization: Bearer tm_live_...`. Keep it on your server. A browser only needs the `ticket` from step 1.
 
 ### Small files (up to 90 MB): one request
@@ -50,6 +52,14 @@ curl -X POST https://your-host/api/v1/upload \
   -H "Content-Type: image/jpeg" \
   --data-binary @photo.jpg
 ```
+
+### Getting a file back
+
+```bash
+curl -H "Authorization: Bearer $TELEMOON_KEY" -o photo.jpg https://your-host/api/v1/files/FILE_ID/content
+```
+
+The key needs `read`. To let others open the file, use `share.url`; to post it, use `share.postingUrl`.
 
 ### Larger files: an upload session
 

@@ -7,7 +7,8 @@ export default function ApiKeysModal({ onClose }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [name, setName] = useState("");
-  const [rootFolderPath, setRootFolderPath] = useState("Senay SMM");
+  const [rootFolderPath, setRootFolderPath] = useState("");
+  const [canRead, setCanRead] = useState(true);
   const [canShare, setCanShare] = useState(true);
   const [creating, setCreating] = useState(false);
   const [newRawKey, setNewRawKey] = useState("");
@@ -35,10 +36,10 @@ export default function ApiKeysModal({ onClose }) {
     setError("");
     setNewRawKey("");
     try {
-      const scopes = canShare ? ["upload", "create_share"] : ["upload"];
+      const scopes = ["upload", ...(canRead || canShare ? ["read"] : []), ...(canShare ? ["create_share"] : [])];
       const res = await api.createApiKey({
         name: name.trim(),
-        rootFolderPath: rootFolderPath.trim() || "/",
+        rootFolderPath: rootFolderPath.trim() || name.trim().replace(/[/\\]|\.\.+/g, " ").trim(),
         scopes,
       });
       setNewRawKey(res.rawKey);
@@ -79,32 +80,42 @@ export default function ApiKeysModal({ onClose }) {
           <button type="button" className="ghost" onClick={onClose} aria-label="Close"><XIcon /></button>
         </header>
         <div className="modal-body" style={{ minHeight: "auto", padding: "20px", display: "block" }}>
-          <form onSubmit={create} style={{ display: "grid", gap: 12, marginBottom: 20, padding: 14, border: "1px solid var(--line)", borderRadius: 12, background: "var(--panel-2)" }}>
-            <div style={{ display: "grid", gap: 8, gridTemplateColumns: "1fr 1fr" }}>
+          <p className="dim" style={{ margin: "0 0 14px", fontSize: "0.88rem" }}>
+            A key lets another app keep its files here. It only sees its own folder.{" "}
+            <a href="https://github.com/eyuelkebede20/TeleMoon/blob/main/docs/UPLOADS.md#uploading-with-the-api" target="_blank" rel="noreferrer">How to use it</a>
+          </p>
+          <form onSubmit={create} style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12, width: "100%", maxWidth: "none", minWidth: 0, boxSizing: "border-box", marginBottom: 20, padding: 14, border: "1px solid var(--line)", borderRadius: 12, background: "var(--panel-2)" }}>
+            <div style={{ display: "grid", gap: 8, gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 170px), 1fr))" }}>
               <label style={{ display: "grid", gap: 4, fontSize: "0.84rem" }}>
                 <span className="dim">Key name</span>
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Senay SMM Prod"
-                  style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--ink-2)" }}
+                  placeholder="e.g. My website"
+                  style={{ width: "100%", minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--ink-2)" }}
                 />
               </label>
               <label style={{ display: "grid", gap: 4, fontSize: "0.84rem" }}>
-                <span className="dim">Root folder scope</span>
+                <span className="dim">Folder it may use</span>
                 <input
                   value={rootFolderPath}
                   onChange={(e) => setRootFolderPath(e.target.value)}
-                  placeholder="Senay SMM"
-                  style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--ink-2)" }}
+                  placeholder={name.trim() || "Same as the name"}
+                  style={{ width: "100%", minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--ink-2)" }}
                 />
               </label>
             </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.85rem", cursor: "pointer" }}>
-                <input type="checkbox" checked={canShare} onChange={(e) => setCanShare(e.target.checked)} />
-                Allow creating public share URLs
-              </label>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
+              <div style={{ display: "grid", gap: 6, fontSize: "0.85rem" }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input type="checkbox" checked={canRead || canShare} disabled={canShare} onChange={(e) => setCanRead(e.target.checked)} />
+                  It may download files
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input type="checkbox" checked={canShare} onChange={(e) => setCanShare(e.target.checked)} />
+                  Every upload gets a public link
+                </label>
+              </div>
               <button type="submit" className="btn btn-moon" disabled={!name.trim() || creating}>
                 {creating ? "Creating…" : "Create API key"}
               </button>
@@ -112,7 +123,7 @@ export default function ApiKeysModal({ onClose }) {
           </form>
 
           {newRawKey && (
-            <div style={{ marginBottom: 18, padding: 14, border: "1px solid var(--moon-deep)", borderRadius: 12, background: "var(--ink-2)" }}>
+            <div style={{ width: "100%", boxSizing: "border-box", marginBottom: 18, padding: 14, border: "1px solid var(--moon-deep)", borderRadius: 12, background: "var(--ink-2)" }}>
               <div style={{ fontSize: "0.85rem", marginBottom: 8, color: "var(--moon)" }}>
                 Copy this API key now — it will never be shown again.
               </div>
@@ -158,7 +169,7 @@ export default function ApiKeysModal({ onClose }) {
                       {k.revokedAt && <span className="mono" style={{ color: "var(--danger)" }}>· revoked</span>}
                     </div>
                     <div className="mono dim" style={{ fontSize: "0.78rem", marginTop: 2 }}>
-                      {k.prefix}…{k.last4} · root: {k.rootFolderPath} · scopes: {(k.scopes || []).join(", ")}
+                      {k.prefix}…{k.last4} · folder: {k.rootFolderPath} · {(k.scopes || []).join(", ")}
                     </div>
                     <div className="mono dim" style={{ fontSize: "0.75rem", marginTop: 2 }}>
                       created {fmtDate(k.createdAt)} · last used {fmtDate(k.lastUsedAt)}

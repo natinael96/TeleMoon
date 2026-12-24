@@ -539,7 +539,9 @@ export async function createPostingCopy(
       "-map",
       "0:a?",
       "-vf",
-      "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+      // 1920x1080 at most, or 1080x1920 for vertical videos
+      "scale='if(gt(iw,ih),min(1920,iw),min(1080,iw))':'if(gt(iw,ih),min(1080,ih),min(1920,ih))'" +
+        ":force_original_aspect_ratio=decrease:force_divisible_by=2",
       "-c:v",
       "libx264",
       "-preset",

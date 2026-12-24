@@ -17,7 +17,9 @@ import {
 import { claimNextVideoJob } from "../src/api-db.js";
 import { resetRateLimitsForTests } from "../src/auth.js";
 import { tg } from "../src/telegram.js";
-import { processSingleVideoJob } from "../src/worker.js";
+import { createPostingCopy, probeVideo } from "../src/ffmpeg.js";
+import { deliverVideoWebhook, needsPostingCopy, processSingleVideoJob } from "../src/worker.js";
+import { teleMoon } from "../../docs/examples/telemoon-server.ts";
 
 const execFileAsync = promisify(execFile);
 const { Api } = telegram;
@@ -180,6 +182,21 @@ try {
   );
   const rotatedBuf = await fsp.readFile(rotatedMp4);
 
+  // Posting copies keep the full 1080 px of width of a vertical video (Reels, TikTok).
+  for (const [from, to] of [["1080x1920", "1080x1920"], ["2160x3840", "1080x1920"], ["3840x2160", "1920x1080"], ["720x1280", "720x1280"]]) {
+    const src = path.join(testTmpDir, `src_${from}.mp4`);
+    const out = path.join(testTmpDir, `out_${from}.mp4`);
+    await execFileAsync(cfg.ffmpegPath, ["-nostdin", "-y", "-f", "lavfi", "-i", `testsrc2=duration=1:size=${from}:rate=3`, "-c:v", "libx264", "-preset", "ultrafast", src], { timeout: 60_000 });
+    const made = await createPostingCopy(src, out, await probeVideo(src));
+    assert.equal(`${made.width}x${made.height}`, to, `posting copy of ${from}`);
+  }
+  const h264 = { width: 1080, height: 1920, videoCodec: "h264", audioCodec: "aac" };
+  assert.equal(needsPostingCopy("a.MP4", 1000, h264), false);
+  assert.equal(needsPostingCopy("a.mov", 1000, h264), false);
+  assert.equal(needsPostingCopy("a.mkv", 1000, h264), true, "platforms do not take MKV");
+  assert.equal(needsPostingCopy("a.mov", 1000, { ...h264, videoCodec: "hevc" }), true);
+  assert.equal(needsPostingCopy("a.mp4", cfg.postingCopyMaxBytes + 1, h264), true);
+
   // Upload via /v1/upload requesting posting copy + 1 hour share expiry
   const up1 = await req("POST", "/v1/upload", rotatedBuf, {
     ...apiHdr,
@@ -203,6 +220,14 @@ try {
   assert.equal(listSub.data.files.length, 1);
   assert.equal(listSub.data.files[0].id, file1Id);
 
+  // The posting link is known at once, says "not yet" while the copy is made, then gives the copy.
+  const posting = up1.data.share.postingUrl;
+  assert.match(posting, /\/api\/share\/[^/]+\/posting\/reel\.mp4$/);
+  const early = await fetch(posting);
+  assert.equal(early.status, 503);
+  assert.ok(Number(early.headers.get("retry-after")) > 0);
+  assert.equal((await fetch(up1.data.share.url)).status, 200, "the original opens straight away");
+
   // Process video job -> checks L11 rotation swap + Posting Copy generation + L2 poster/part saving
   const job1 = await claimNextVideoJob("test-worker");
   assert.equal(job1.file_id, file1Id);
@@ -211,6 +236,31 @@ try {
   assert.equal(res1.status, "done");
   assert.ok(res1.probe.height > res1.probe.width, `L11: Rotated 90deg swapped width/height (${res1.probe.width}x${res1.probe.height})`);
   assert.ok(res1.postingCopy?.share_id, "Posting Copy generated and shared");
+  const ready = await fetch(posting);
+  assert.equal(ready.status, 200);
+  assert.equal(ready.headers.get("content-type"), "video/mp4");
+  assert.equal(Number(ready.headers.get("content-length")), res1.postingCopy.size);
+  assert.equal((await ready.arrayBuffer()).byteLength, res1.postingCopy.size);
+  assert.notEqual(res1.postingCopy.size, rotatedBuf.length, "it is the copy, not the original");
+
+  // Webhooks are signed so that only the holder of the key can check them.
+  let hook;
+  const receiver = http.createServer(async (r, s) => {
+    let body = "";
+    for await (const c of r) body += c;
+    hook = { body, signature: r.headers["x-telemoon-key-signature"] };
+    s.end();
+  });
+  await new Promise((r) => receiver.listen(0, "127.0.0.1", r));
+  await deliverVideoWebhook(
+    { ...job1, callback_url: `http://127.0.0.1:${receiver.address().port}/` },
+    { event: "video.processed", fileId: file1Id }
+  );
+  receiver.close();
+  const sdk = teleMoon({ url: baseUrl.replace("/api", ""), key: rawKey });
+  assert.equal(sdk.isFromTeleMoon(hook.body, hook.signature), true);
+  assert.equal(sdk.isFromTeleMoon(`${hook.body} `, hook.signature), false);
+  assert.equal(sdk.isFromTeleMoon(hook.body, undefined), false);
   assert.ok(res1.parts.length >= 1);
   const orig1 = await Share.findOne({ id: origShare1Id }).lean();
   assert.ok(orig1.expires_at > now());

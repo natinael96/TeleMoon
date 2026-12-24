@@ -1,5 +1,7 @@
 # 🌙 TeleMoon
 
+**Get the app:** [latest release](https://github.com/eyuelkebede20/TeleMoon/releases/latest) (Windows; Android from the first signed release).
+
 A Google-Drive-style web app whose storage backend is a **private Telegram channel**. Files of any size are split into pieces that fit Telegram (1.5 GB by default), each stored as one channel message; large videos also get playable parts; TeleMoon keeps the folder tree, reassembles parts on download (with HTTP Range support, so video seeking works), and auto-indexes files your friends drop directly into the channel.
 
 Talks **MTProto** (GramJS) — not the Bot HTTP API, which caps transfers at 20/50 MB.
@@ -14,8 +16,8 @@ Talks **MTProto** (GramJS) — not the Bot HTTP API, which caps transfers at 20/
    npm run dev:server        # terminal 1
    npm run dev:web           # terminal 2 → http://localhost:5173
    ```
-4. **Enter** — type any `@handle` + password. No signup: a new handle becomes yours on the spot.
-5. **Link storage in the app** — paste your private channel's invite link (or pick one of your existing channels from the list). Remembered in the database; no restart needed.
+4. **Sign up** — new accounts need `ALLOW_SIGNUP=true` or an `INVITE_CODE` in `server/.env`; otherwise sign-up is closed.
+5. **Connect Telegram in the app** — the button opens the bot, which asks you to pick your private channel. No restart needed.
 
 ## Production
 
@@ -37,4 +39,4 @@ Telegram Premium accounts can send 4 GB per message. Run `npm run login`, paste 
 - Set `ENCRYPTION_KEY` to encrypt new files before they reach Telegram, and **keep a copy of the key**: without it those files are lost.
 - Deleting files moves them to Trash and soft-deletes them; permanent purging via Blob GC or `/api/v1/files/:id` removes Telegram channel messages too.
 
-Architecture, API surface, invariants, and roadmap: see [CLAUDE.md](CLAUDE.md). Uploading from your own code: [docs/UPLOADS.md](docs/UPLOADS.md), with the full reference in [docs/API_V1.md](docs/API_V1.md).
+Architecture, API surface, invariants, and roadmap: see [CLAUDE.md](CLAUDE.md). What changed: [CHANGELOG.md](CHANGELOG.md). Using TeleMoon as the storage of your own app: [docs/CONNECT_AN_APP.md](docs/CONNECT_AN_APP.md). How uploads work: [docs/UPLOADS.md](docs/UPLOADS.md), with the full reference in [docs/API_V1.md](docs/API_V1.md).

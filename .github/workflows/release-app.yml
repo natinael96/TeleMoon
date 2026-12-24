@@ -1,5 +1,5 @@
 # Publishes a new app version on GitHub whenever the app changes on main. Installed apps look at the newest
-# release and offer it to the user. Versions count up by themselves: 1.1.<number of this run>.
+# release and offer it to the user. Versions count up by themselves: 1.2.<number of this run>.
 name: Release app
 
 on:
@@ -13,7 +13,7 @@ concurrency:
 
 env:
   FLUTTER_VERSION: 3.38.9
-  VERSION: 1.1.${{ github.run_number }}
+  VERSION: 1.2.${{ github.run_number }}
 
 jobs:
   test:

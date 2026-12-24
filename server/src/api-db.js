@@ -106,8 +106,8 @@ async function withFolderLock(lockKey, fn) {
   }
 }
 
-/** Ensure rootFolderId exists, is a folder, and resolve/create nested safe folderPath under it. */
-export async function resolveFolderPathUnderRoot({ rootFolderId, folderPath, ownerId }) {
+/** Find folderPath under rootFolderId, making missing folders. With create: false, null when one is missing. */
+export async function resolveFolderPathUnderRoot({ rootFolderId, folderPath, ownerId, create = true }) {
   const rootFolder = await getNode(rootFolderId);
   if (!rootFolder || rootFolder.type !== "folder" || rootFolder.deleted_at) {
     throw Object.assign(new Error("API key root folder no longer exists"), { status: 400 });
@@ -131,6 +131,7 @@ export async function resolveFolderPathUnderRoot({ rootFolderId, folderPath, own
       if (existing) {
         return existing.id;
       }
+      if (!create) return null;
       try {
         const created = await createFolderNode({
           parentId: currentId,
@@ -152,6 +153,7 @@ export async function resolveFolderPathUnderRoot({ rootFolderId, folderPath, own
         throw err;
       }
     });
+    if (!currentId) return null;
   }
 
   return currentId;
@@ -166,7 +168,7 @@ export async function isNodeInsideRoot(nodeId, rootFolderId) {
    API KEYS
    ========================================================================== */
 
-const ALLOWED_SCOPES = new Set(["upload", "create_share"]);
+const ALLOWED_SCOPES = new Set(["upload", "read", "create_share"]);
 
 export async function createApiKey({ userId, name, scopes, rootFolderId, rootFolderPath }) {
   const cleanName = String(name || "").replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 80);
@@ -174,10 +176,10 @@ export async function createApiKey({ userId, name, scopes, rootFolderId, rootFol
     throw Object.assign(new Error("API key name is required"), { status: 400 });
   }
 
-  const requestedScopes = Array.isArray(scopes) && scopes.length ? scopes : ["upload", "create_share"];
+  const requestedScopes = Array.isArray(scopes) && scopes.length ? scopes : ["upload", "read", "create_share"];
   const validScopes = [...new Set(requestedScopes.filter((s) => ALLOWED_SCOPES.has(s)))];
   if (validScopes.length === 0) {
-    throw Object.assign(new Error("At least one valid scope (upload, create_share) is required"), { status: 400 });
+    throw Object.assign(new Error("At least one valid scope (upload, read, create_share) is required"), { status: 400 });
   }
 
   let resolvedRootId = "root";

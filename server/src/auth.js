@@ -251,7 +251,11 @@ export function authApiKey(requiredScope = null, { rateLimitBucket = "upload", s
         return res.status(401).json({ error: "Invalid or revoked API key" });
       }
 
-      if (requiredScope && !(apiKey.scopes || []).includes(requiredScope)) {
+      const scopes = apiKey.scopes || [];
+      // A key that can make public links can already get at the content, so it may read too.
+      const allowed = !requiredScope || scopes.includes(requiredScope) ||
+        (requiredScope === "read" && scopes.includes("create_share"));
+      if (!allowed) {
         return res.status(403).json({ error: `API key missing required scope: ${requiredScope}` });
       }
 
