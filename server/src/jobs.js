@@ -1,7 +1,7 @@
 import bigInt from "big-integer";
 import {
   now, ApiKeyBlob, Blob, Chunk, Node, FileVersion, Share, VideoJob,
-  getDerivedFileIds, getUserChannelId, Grant,
+  getDerivedFileIds, getSetting, getUserChannelId, Grant, setSetting,
 } from "./db.js";
 import { deleteMessages, normalizeChannelRef, resolvePeer, tg } from "./telegram.js";
 import { startKeepAlive } from "./keepalive.js";
@@ -308,6 +308,16 @@ export async function createDBSnapshot() {
   return null;
 }
 
+/** Runs the cleanup when the last one was a day ago. The very first call only starts the clock. */
+export async function runDailyGC(run = runBlobGC) {
+  const last = Number(await getSetting("gc_last_run")) || 0;
+  if (last && now() - last < 24 * 60 * 60 * 1000) return false;
+  await setSetting("gc_last_run", String(now()));
+  if (!last) return false;
+  await run();
+  return true;
+}
+
 /**
  * Start background maintenance schedules.
  */
@@ -315,10 +325,10 @@ export function startBackgroundJobs() {
   // Auto-ping keep-alive (prevents cloud container idle sleep)
   startKeepAlive();
 
-  // Run GC daily (24h)
+  // Empty the trash daily. When it last ran is kept in the database: servers that restart often never reach 24 hours.
   setInterval(() => {
-    runBlobGC().catch((e) => console.error("[gc scheduled error]", e.message));
-  }, 24 * 60 * 60 * 1000);
+    runDailyGC().catch((e) => console.error("[gc scheduled error]", e.message));
+  }, 60 * 60 * 1000);
 
   // Run DB snapshot daily (no-op for MongoDB Atlas)
   setInterval(() => {
@@ -330,9 +340,8 @@ export function startBackgroundJobs() {
     cleanupAbandonedUploadSessions().catch((e) => console.error("[session cleanup error]", e.message));
   }, 30 * 60 * 1000);
 
-  // Initial dry-run GC check and session cleanup 10 seconds after boot
+  // Session cleanup 10 seconds after boot
   setTimeout(() => {
-    runBlobGC({ dryRun: true }).catch(() => {});
     cleanupAbandonedUploadSessions().catch(() => {});
   }, 10000);
 }
