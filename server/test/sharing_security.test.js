@@ -421,6 +421,14 @@ try {
   await resumeImports();
   r = await until("resumed import", async () => { const s = (await req("GET", "/tg/import", { as: ann })).data; return s.state === "done" && s; });
   assert.equal(r.found, 1);
+  // Starting again at the very moment it finishes is not forgotten.
+  for (let i = 0; i < 10; i++) {
+    await ImportJob.updateOne({ user_id: ann.id }, { $set: { state: "running", next_id: 5 } });
+    await resumeImports();
+    await until(`restart ${i}`, async () => {
+      for (let n = 0; n < 50; n++) if ((await ImportJob.findOne({ user_id: ann.id }).lean()).state === "done") return true;
+    });
+  }
 
   // The same post twice at once: one file, and the cleanup job does not delete the message behind it.
   messages.set(60, { caption: "", media: doc("sixty.pdf", 5) });

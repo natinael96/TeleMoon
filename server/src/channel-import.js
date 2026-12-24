@@ -72,7 +72,12 @@ function carryOn(userId) {
         $set: { state: "failed", error: e.status ? e.message : "Telegram stopped answering. Press the button to try again.", updated_at: now() },
       }).catch(() => {});
     })
-    .finally(() => running.delete(userId)));
+    .then(async () => {
+      running.delete(userId);
+      // Someone may have pressed start while this one was finishing.
+      if (await ImportJob.exists({ user_id: userId, state: "running" })) carryOn(userId);
+    })
+    .catch((e) => console.error("[import]", e.message)));
 }
 
 async function fetchBatch(channel, ids) {
