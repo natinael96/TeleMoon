@@ -43,7 +43,14 @@ try {
   const pubStatus = await req("GET", "/public-status");
   assert.equal(pubStatus.status, 200, "/api/public-status returns 200");
   assert.ok(typeof pubStatus.data.users === "number", "Returns user count");
-  assert.ok(pubStatus.data.botUsername, "Returns bot username");
+  const { tg } = await import("../src/telegram.js");
+  const { cfg } = await import("../src/config.js");
+  const before = [tg.botUsername, cfg.botUsername];
+  [tg.botUsername, cfg.botUsername] = [null, ""];
+  assert.equal((await req("GET", "/public-status")).data.botUsername, null, "No bot is named when none is set up");
+  tg.botUsername = "my_bot";
+  assert.equal((await req("GET", "/public-status")).data.botUsername, "my_bot", "Returns bot username");
+  [tg.botUsername, cfg.botUsername] = before;
 
   // 2. Test /api/auth/signup validation
   const badHandle = await req("POST", "/auth/signup", { handle: "a", password: testPassword });
@@ -151,7 +158,8 @@ try {
   assert.equal((await req("GET", "/auth/me", null, known.data.token)).status, 200);
   assert.equal((await enter(testHandle, "wrongPassword!")).status, 401);
   assert.equal((await enter("a", testPassword)).status, 400);
-  assert.equal((await enter(testHandle, "123")).status, 400);
+  assert.equal((await enter(testHandle, "123")).status, 401);
+  assert.equal((await enter(`${testHandle}_new`, "1234567")).status, 400, "too short for a new account");
   assert.equal((await enter({ $ne: null }, testPassword)).status, 400, "query objects are not handles");
   const claimed = await enter(`${testHandle}_2`, testPassword);
   assert.equal(claimed.status, 201);

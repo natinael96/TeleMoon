@@ -11,6 +11,7 @@ import {
   connectDB, now, uid, ApiKey, Chunk, Node, User, VideoJob, createFileNode, createShare,
   derivedShareExpiry, getChunksForNodeOrBlob, getUserChannelId, syncDerivedShares,
 } from "./db.js";
+import { publicRequest } from "./keepalive.js";
 import { claimNextVideoJob, renewVideoJobLease } from "./api-db.js";
 import {
   checkBinaries, createPostingCopy, extractPoster, getDiskStats, probeVideo, splitMp4Parts,
@@ -136,7 +137,7 @@ export function needsPostingCopy(name, size, probe, maxBytes = cfg.postingCopyMa
   );
 }
 
-export async function deliverVideoWebhook(job, payload) {
+export async function deliverVideoWebhook(job, payload, { request = publicRequest } = {}) {
   if (!job?.callback_url) return;
   try {
     const body = JSON.stringify(payload);
@@ -151,12 +152,7 @@ export async function deliverVideoWebhook(job, payload) {
       headers["X-TeleMoon-Signature"] =
         "sha256=" + crypto.createHmac("sha256", cfg.webhookSecret).update(body).digest("hex");
     }
-    await fetch(job.callback_url, {
-      method: "POST",
-      headers,
-      body,
-      signal: AbortSignal.timeout(10_000),
-    });
+    await request(job.callback_url, { method: "POST", headers, body });
   } catch (err) {
     console.warn(`[worker webhook] failed for job=${job.id}:`, err.message);
   }
@@ -660,8 +656,13 @@ export async function runWorkerLoop() {
 
   const workerId = `worker-${os.hostname()}-${process.pid}`;
   let stopping = false;
-  process.on("SIGINT", () => { stopping = true; });
-  process.on("SIGTERM", () => { stopping = true; });
+  // Also when the server is gone, or a crash would leave a worker behind. A video that is not done by then is
+  // taken up again by the next worker.
+  const stop = () => {
+    stopping = true;
+    setTimeout(() => process.exit(0), 8000).unref();
+  };
+  for (const event of ["SIGINT", "SIGTERM", "disconnect"]) process.on(event, stop);
 
   console.log(`[worker] started ${workerId} (concurrency=${cfg.workerConcurrency})`);
 
@@ -695,7 +696,7 @@ export async function runWorkerLoop() {
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
-  runWorkerLoop().catch((e) => {
+  runWorkerLoop().then(() => process.exit(0), (e) => {
     console.error("[worker fatal]", e);
     process.exit(1);
   });

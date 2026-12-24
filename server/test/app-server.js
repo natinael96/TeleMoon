@@ -12,7 +12,7 @@ process.env.TMP_DIR ||= await fsp.mkdtemp(path.join(os.tmpdir(), "telemoon-app-t
 
 const { default: express } = await import("express");
 const { default: mongoose } = await import("mongoose");
-const { default: telegram } = await import("telegram");
+const { default: telegram } = await import("teleproto");
 const { default: bigInt } = await import("big-integer");
 const { cfg } = await import("../src/config.js");
 const { connectDB, User } = await import("../src/db.js");
@@ -52,7 +52,7 @@ Object.assign(tg, {
       return { id };
     },
     getMessages: async (_p, { ids }) => ids.map((id) => (messages.has(id) ? { id, media: { id } } : null)),
-    iterDownload: async function* ({ file, offset }) { yield messages.get(file.id).subarray(Number(offset)); },
+    iterDownload: async function* (file, { offset }) { yield messages.get(file.id).subarray(Number(offset)); },
     sendMessage: async (_t, o) => { said.push(o.message); return { id: nextId++ }; },
     invoke: async () => ({ participant: new Api.ChannelParticipantCreator({ userId: bigInt(1), adminRights: new Api.ChatAdminRights({}) }) }),
     deleteMessages: async (_p, ids) => { ids.forEach((id) => messages.delete(id)); },

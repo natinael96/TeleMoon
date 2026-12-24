@@ -7,7 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
 import express from "express";
-import telegram from "telegram";
+import telegram from "teleproto";
 import bigInt from "big-integer";
 import { api } from "../src/routes.js";
 import { cfg } from "../src/config.js";
@@ -93,7 +93,7 @@ try {
         const b = msgFiles.get(id);
         return b ? { id, media: { size: b.length, id } } : null;
       }),
-    iterDownload: async function* ({ file }) {
+    iterDownload: async function* (file) {
       yield msgFiles.get(file.id);
     },
     deleteMessages: async (_peer, ids) => {
@@ -254,7 +254,8 @@ try {
   await new Promise((r) => receiver.listen(0, "127.0.0.1", r));
   await deliverVideoWebhook(
     { ...job1, callback_url: `http://127.0.0.1:${receiver.address().port}/` },
-    { event: "video.processed", fileId: file1Id }
+    { event: "video.processed", fileId: file1Id },
+    { request: fetch } // the real one refuses private addresses, such as this receiver's
   );
   receiver.close();
   const sdk = teleMoon({ url: baseUrl.replace("/api", ""), key: rawKey });

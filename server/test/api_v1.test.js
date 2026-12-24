@@ -8,7 +8,7 @@ import http from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
 import express from "express";
-import telegram from "telegram";
+import telegram from "teleproto";
 import bigInt from "big-integer";
 
 const execFileAsync = promisify(execFile);
@@ -100,7 +100,7 @@ function setupMockTelegram(chanId = "9988776655") {
         storedTgMessages.delete(id);
       }
     },
-    iterDownload: async function* ({ file, offset, requestSize }) {
+    iterDownload: async function* (file, { offset, requestSize }) {
       const entry = storedTgMessages.get(file.mockId);
       if (!entry) return;
       const start = Number(offset.toString());

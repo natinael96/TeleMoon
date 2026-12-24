@@ -23,7 +23,7 @@ import {
   SyncJournal, Device, SseTicket, Share, DropLink, TgEntity, Setting, VideoJob,
 } from "./db.js";
 import {
-  sign, signMediaToken, auth, authMedia, isAdminUser, requireAdmin, verifySessionToken, rateLimitByIp, authApiKey,
+  sign, signMediaToken, auth, authMedia, isAdminUser, requireAdmin, sessionFrom, rateLimitByIp, authApiKey,
 } from "./auth.js";
 import { countKeyUse, getVideoJobByFileId, inferMime, isVideoFile } from "./api-db.js";
 import { completeUpload, createUpload, discardUpload, receivePart, uploadStatus } from "./uploads.js";
@@ -46,6 +46,17 @@ import {
 } from "./keepalive.js";
 
 const rawApi = Router();
+
+/** MongoDB reads keys that start with $ as commands. No client of ours sends any, so such a request goes no further. */
+function hasOperator(value, depth = 0) {
+  if (!value || typeof value !== "object") return false;
+  if (depth > 8) return true;
+  return Object.entries(value).some(([k, v]) => k.startsWith("$") || hasOperator(v, depth + 1));
+}
+rawApi.use((req, _res, next) => { req.body ??= {}; next(); }); // Express 5 leaves it out when nothing was sent
+rawApi.use((req, res, next) =>
+  hasOperator(req.body) || hasOperator(req.query) ? res.status(400).json({ error: "Invalid request" }) : next()
+);
 rawApi.use(v1);
 const wrapAsync = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 export const api = new Proxy(rawApi, {
@@ -86,6 +97,11 @@ function checkInviteAccess(req, res) {
   return true;
 }
 
+/** ADMIN_HANDLES makes whoever has that name an administrator, so only the very first account may take one. */
+async function isReservedHandle(handle) {
+  return cfg.adminHandles.includes(handle) && (await User.countDocuments()) > 0;
+}
+
 function peerRefFromChannelId(channelId) {
   const parsed = normalizeChannelRef(channelId);
   const cid =
@@ -101,11 +117,11 @@ async function resolvePeerForChannelId(channelId) {
 
 async function getUserPeer(userId) {
   if (!userId) {
-    throw new Error("No Telegram channel connected");
+    throw Object.assign(new Error("No Telegram channel connected"), { status: 503 });
   }
   const channelId = await getUserChannelId(userId);
   if (!channelId) {
-    throw new Error("No Telegram channel linked for this user");
+    throw Object.assign(new Error("No Telegram channel linked for this user"), { status: 409 });
   }
   return peerRefFromChannelId(channelId);
 }
@@ -135,7 +151,15 @@ api.post("/keep-alive", requireAdmin, async (req, res) => {
   res.json({ keepAlive: updated });
 });
 
-api.get("/status", async (_req, res) => {
+api.get("/status", async (req, res) => {
+  if (!(await sessionFrom(req.headers.authorization?.replace(/^Bearer\s+/i, "")))) {
+    return res.json({
+      telegram: tg.ready ? "connected" : "offline",
+      clientConnected: Boolean(tg.client),
+      mode: tg.mode,
+      chunkBytes: cfg.chunkBytes,
+    });
+  }
   const userCount = await User.countDocuments();
   res.json({
     telegram: tg.ready ? "connected" : "offline",
@@ -154,23 +178,27 @@ api.get("/public-status", async (_req, res) => {
   const userCount = await User.countDocuments();
   res.json({
     users: userCount,
-    botUsername: tg.botUsername || cfg.botUsername || "Telemoon2bot",
+    botUsername: tg.botUsername || cfg.botUsername || null,
     signup: signupMode(),
     telegram: tg.ready ? "connected" : "offline",
     clientConnected: Boolean(tg.client),
     mode: tg.mode,
-    channel: tg.channel?.title || null,
   });
 });
 
 /* ------------------------------------------------------------------ auth */
 
-const authLoginLimiter = rateLimitByIp({ name: "auth-login", max: 40, windowMs: 60_000 });
+const authLoginLimiter = rateLimitByIp({ name: "auth-login", max: 20, windowMs: 60_000 });
+// Per account as well, for guesses that come from many addresses.
+const authAccountLimiter = rateLimitByIp({
+  name: "auth-account", max: 30, windowMs: 15 * 60_000,
+  by: (req) => String(req.body?.handle || "").trim().replace(/^@/, "").toLowerCase().slice(0, 64),
+});
 const authSignupLimiter = rateLimitByIp({ name: "auth-signup", max: 25, windowMs: 60_000 });
 
 const DUMMY_PASS_HASH = "$2a$10$7EqJtq98hPqEX7fNZaFWoOHiH4M2xG7e1wH1pS7yX4rI1N9jY1v1W";
 
-api.post("/auth/login", authLoginLimiter, async (req, res) => {
+api.post("/auth/login", authLoginLimiter, authAccountLimiter, async (req, res) => {
   const { password } = req.body || {};
   const handle =
     typeof req.body?.handle === "string"
@@ -211,10 +239,11 @@ api.post("/auth/signup", authSignupLimiter, async (req, res) => {
   if (!/^[a-z0-9_]{3,32}$/.test(handle)) {
     return bad(res, 400, "Handle must be 3–32 letters, numbers, or underscores");
   }
-  if (typeof password !== "string" || password.length < 6) {
-    return bad(res, 400, "Password must be at least 6 characters");
+  if (typeof password !== "string" || password.length < 8) {
+    return bad(res, 400, "Password must be at least 8 characters");
   }
   if (!checkInviteAccess(req, res)) return;
+  if (await isReservedHandle(handle)) return bad(res, 403, "This handle is reserved");
 
   const existing = await User.findOne({ handle }, { id: 1 }).lean();
   if (existing) {
@@ -247,7 +276,7 @@ api.post("/auth/signup", authSignupLimiter, async (req, res) => {
   });
 });
 
-api.post("/auth/enter", authSignupLimiter, async (req, res) => {
+api.post("/auth/enter", authLoginLimiter, authAccountLimiter, authSignupLimiter, async (req, res) => {
   const { password } = req.body || {};
   const handle =
     typeof req.body?.handle === "string"
@@ -255,8 +284,8 @@ api.post("/auth/enter", authSignupLimiter, async (req, res) => {
       : "";
   if (!/^[a-z0-9_]{3,32}$/.test(handle))
     return bad(res, 400, "handle: 3–32 letters, digits or _");
-  if (typeof password !== "string" || password.length < 6)
-    return bad(res, 400, "password: at least 6 characters");
+  if (typeof password !== "string" || !password)
+    return bad(res, 400, "Password is required");
 
   const user = await User.findOne({ handle }).lean();
   if (user) {
@@ -276,7 +305,9 @@ api.post("/auth/enter", authSignupLimiter, async (req, res) => {
     });
   }
 
+  if (password.length < 8) return bad(res, 400, "Password must be at least 8 characters");
   if (!checkInviteAccess(req, res)) return;
+  if (await isReservedHandle(handle)) return bad(res, 403, "This handle is reserved");
   const isFirstUser = (await User.countDocuments()) === 0;
   const u = {
     id: uid(),
@@ -319,8 +350,8 @@ api.post("/auth/logout-all", auth, async (req, res) => {
 
 api.post("/auth/change-password", auth, async (req, res) => {
   const { currentPassword, newPassword } = req.body || {};
-  if (typeof currentPassword !== "string" || typeof newPassword !== "string" || newPassword.length < 6) {
-    return bad(res, 400, "currentPassword and newPassword (at least 6 chars) are required");
+  if (typeof currentPassword !== "string" || typeof newPassword !== "string" || newPassword.length < 8) {
+    return bad(res, 400, "currentPassword and newPassword (at least 8 characters) are required");
   }
   const user = await User.findOne({ id: req.user.id }).lean();
   if (!user || !(await bcrypt.compare(currentPassword, user.pass_hash))) {
@@ -330,7 +361,7 @@ api.post("/auth/change-password", auth, async (req, res) => {
   const updated = await User.findOneAndUpdate(
     { id: req.user.id },
     { $set: { pass_hash: passHash }, $inc: { token_version: 1 } },
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
   await record(updated.id, updated.id, "password_changed");
   res.json({ ok: true, token: sign(updated) });
@@ -466,7 +497,7 @@ api.get("/sync/delta", auth, async (req, res) => {
   // Update device tracking if header is present
   const deviceId = req.headers["x-device-id"];
   if (deviceId && result.cursor) {
-    await updateDeviceCursor(deviceId, result.cursor);
+    await updateDeviceCursor(deviceId, req.user.id, result.cursor);
   }
 
   res.json(result);
@@ -492,16 +523,8 @@ api.get("/sync/events", async (req, res) => {
     userId = await verifyAndConsumeSSETicket(req.query.ticket);
   }
 
-  // Header or query JWT auth for native clients
-  if (!userId) {
-    const raw = req.headers.authorization?.replace(/^Bearer\s+/i, "") || req.query.t;
-    if (raw) {
-      try {
-        const decoded = verifySessionToken(raw);
-        if (decoded) userId = decoded.id;
-      } catch (_) {}
-    }
-  }
+  // Native clients can send a header. Browsers cannot here, and use a ticket.
+  if (!userId) userId = (await sessionFrom(req.headers.authorization?.replace(/^Bearer\s+/i, "")))?.id;
 
   if (!userId) {
     return res.status(401).send("Unauthorized");
@@ -896,7 +919,9 @@ api.get("/drop/:code", dropInfoLimiter, async (req, res) => {
 });
 
 // Verify password/PIN for a drop link
-api.post("/drop/:code/verify", dropVerifyLimiter, async (req, res) => {
+const dropVerifyLinkLimiter = rateLimitByIp({ name: "drop-verify-link", max: 60, windowMs: 60_000, by: (req) => String(req.params.code).toLowerCase() });
+const dropCreateLimiter = rateLimitByIp({ name: "drop-create", max: 120, windowMs: 60_000 });
+api.post("/drop/:code/verify", dropVerifyLimiter, dropVerifyLinkLimiter, async (req, res) => {
   const link = await getDropLinkByCode(req.params.code);
   if (!link || !link.is_active) {
     return bad(res, 404, "Upload link not found or inactive");
@@ -910,8 +935,8 @@ api.post("/drop/:code/verify", dropVerifyLimiter, async (req, res) => {
   const pwd = password === undefined || password === null ? "" : String(password);
   const ok =
     Boolean(pwd) &&
-    (bcrypt.compareSync(pwd, link.password_hash) ||
-      (pwd.trim() && bcrypt.compareSync(pwd.trim(), link.password_hash)));
+    ((await bcrypt.compare(pwd, link.password_hash)) ||
+      (pwd.trim() !== pwd && (await bcrypt.compare(pwd.trim(), link.password_hash))));
   if (!ok) {
     return bad(res, 401, "Incorrect password or PIN");
   }
@@ -920,9 +945,9 @@ api.post("/drop/:code/verify", dropVerifyLimiter, async (req, res) => {
 });
 
 // Public drop chunked upload initialization
-api.post("/drop/:code/uploads", verifyDropTicket, async (req, res) => {
+api.post("/drop/:code/uploads", dropCreateLimiter, verifyDropTicket, async (req, res) => {
   const { name, size, mime, hash, clientModifiedAt } = req.body || {};
-  if (!name || !(Number.isFinite(size) && size >= 0)) {
+  if (!name || !(Number.isSafeInteger(size) && size >= 0)) {
     return bad(res, 400, "name and size required");
   }
   if (size > cfg.dropMaxBytes) {
@@ -930,35 +955,13 @@ api.post("/drop/:code/uploads", verifyDropTicket, async (req, res) => {
   }
 
   const dropLink = req.dropLink;
-  if ((dropLink.upload_count || 0) >= cfg.dropMaxFilesPerLink) {
+  // Unfinished ones count too: each takes disk space here.
+  const open = await Upload.countDocuments({ drop_link_id: dropLink.id, status: { $ne: "completed" } });
+  if ((dropLink.upload_count || 0) + open >= cfg.dropMaxFilesPerLink) {
     return bad(res, 429, "This upload link has reached its maximum file upload limit");
   }
 
-  // Deduplication check
-  if (hash && size > 0) {
-    const verifiedBlob = await findVerifiedBlob(dropLink.owner_id, hash, size);
-    if (verifiedBlob) {
-      try {
-        const { node, cursor } = await createFileNode({
-          parentId: dropLink.folder_id,
-          name,
-          size,
-          mime,
-          ownerId: dropLink.owner_id,
-          hash,
-          clientModifiedAt,
-          blobId: verifiedBlob.id,
-        });
-
-        await incrementDropLinkUploadCount(dropLink.id);
-        emitSyncChange(dropLink.owner_id, cursor);
-        return res.json({ dedup: true, node, cursor });
-      } catch (e) {
-        return bad(res, 500, e.message);
-      }
-    }
-  }
-
+  // No shortcut for content that is already here: it would tell strangers which files the owner has.
   res.json(
     await createUpload({
       name: String(name),
@@ -976,7 +979,7 @@ api.post("/drop/:code/uploads", verifyDropTicket, async (req, res) => {
 
 async function loadDropUpload(req, res) {
   const up = await Upload.findOne({ id: req.params.id }).lean();
-  if (!up || up.user_id !== req.dropLink.owner_id || up.parent_id !== req.dropLink.folder_id) {
+  if (!up || up.drop_link_id !== req.dropLink.id) { // the owner has uploads of their own
     bad(res, 404, "upload not found");
     return null;
   }
@@ -1008,7 +1011,7 @@ api.post("/drop/:code/uploads/:id/complete", verifyDropTicket, async (req, res) 
   if (!up) return;
   await uploadReply(res, async () => {
     const node = await completeUpload(up, { wait: !prefersAsync(req) });
-    if (node) return { ok: true, node };
+    if (node) return { ok: true, node: { id: node.id, name: node.name, size: node.size } }; // the rest is the owner's business
     res.status(202);
     return { status: "finalizing", uploadId: up.id };
   });
@@ -1140,8 +1143,9 @@ api.post("/uploads", auth, async (req, res) => {
 
   const { ownerId } = await requireAccess(parentId, req.user.id, "editor", { type: "folder", allowRoot: true });
   const guest = ownerId !== req.user.id;
-  if (!name || !(Number.isFinite(size) && size >= 0))
+  if (!name || !(Number.isSafeInteger(size) && size >= 0))
     return bad(res, 400, "name and size required");
+  if ([hash, replaceNodeId, onNameConflict].some((v) => v != null && typeof v !== "string")) return bad(res, 400, "Invalid request");
 
   // Check ownership and version conflict early if replacing a node
   if (replaceNodeId) {
@@ -1353,8 +1357,16 @@ async function serveNodeContent(req, res, node, { blobIdOverride = null, sizeOve
     return resolved;
   };
 
+  // Content only changes together with its blob, so a browser that has it need not have it sent again.
+  const etag = `"${blobIdOverride || node.blob_id || `${node.id}-${node.updated_at}`}-${total}"`;
+  const caching = { ETag: etag, "Cache-Control": req.user ? "private, max-age=300" : "no-cache" };
+  if (String(req.headers["if-none-match"] || "").split(",").some((t) => t.trim().replace(/^W\//, "") === etag)) {
+    return res.status(304).set(caching).end();
+  }
+
   let start = 0, end = Math.max(total - 1, 0), status = 200;
-  const range = req.headers.range;
+  // A half-finished download of an older version must start over, not continue with the new one.
+  const range = !req.headers["if-range"] || req.headers["if-range"] === etag ? req.headers.range : undefined;
   if (range && total > 0) {
     const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
     if (m && (m[1] || m[2])) {
@@ -1422,6 +1434,7 @@ async function serveNodeContent(req, res, node, { blobIdOverride = null, sizeOve
     req.query.dl === "1" || !SAFE_INLINE_MIMES.has(contentType) ? "attachment" : "inline";
 
   const responseHeaders = {
+    ...caching,
     "Accept-Ranges": "bytes",
     "Content-Type": contentType,
     "Content-Length": String(total === 0 ? 0 : end - start + 1),
@@ -1732,5 +1745,6 @@ rawApi.use((err, _req, res, _next) => {
   if (res.headersSent) return;
   const status = err?.status || 500;
   if (status >= 500) console.error("[api error]", err);
-  res.status(status).json({ error: err?.message || "Internal server error" });
+  // Messages we wrote ourselves carry a status. Others can name hosts, paths or queries.
+  res.status(status).json({ error: err?.status ? err.message : "Internal server error" });
 });

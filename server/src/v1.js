@@ -86,11 +86,11 @@ function peerRefFromCid(channelId) {
 
 async function getUserPeer(userId) {
   if (!userId) {
-    throw new Error("No Telegram channel connected");
+    throw Object.assign(new Error("No Telegram channel connected"), { status: 503 });
   }
   const channelId = await getUserChannelId(userId);
   if (!channelId) {
-    throw new Error("No Telegram channel linked for this user");
+    throw Object.assign(new Error("No Telegram channel linked for this user"), { status: 409 });
   }
   return peerRefFromCid(channelId);
 }
@@ -256,18 +256,19 @@ function formatProcessingStatus(req, job) {
   if (!job) {
     return { status: "none", error: null, probe: null, poster: null, postingCopy: null, parts: [] };
   }
+  const mayLink = !req.apiKey || req.apiKey.scopes.includes("create_share"); // others do not get to see links
   return {
     status: job.status,
     error: sanitizeVideoError(job.error),
     probe: job.probe || null,
-    poster: job.poster?.share_id
+    poster: mayLink && job.poster?.share_id
       ? {
           shareId: job.poster.share_id,
           url: buildShareUrl(req, job.poster.share_id, job.poster.filename || "poster.jpg"),
           size: job.poster.size,
         }
       : null,
-    postingCopy: job.posting_copy?.share_id
+    postingCopy: mayLink && job.posting_copy?.share_id
       ? {
           shareId: job.posting_copy.share_id,
           url: buildShareUrl(
@@ -286,8 +287,8 @@ function formatProcessingStatus(req, job) {
       filename: p.filename,
       size: p.size,
       durationSec: p.durationSec ?? null,
-      shareId: p.share_id,
-      url: buildShareUrl(req, p.share_id, p.filename),
+      shareId: mayLink ? p.share_id : null,
+      url: mayLink && p.share_id ? buildShareUrl(req, p.share_id, p.filename) : null,
     })),
   };
 }
@@ -1107,7 +1108,7 @@ v1.post("/v1/upload-sessions/:id/complete", authUploadTicket, async (req, res) =
   const claimed = await UploadSession.findOneAndUpdate(
     { id: s.id, status: { $in: ["active", "failed"] } },
     { $set: { status: "finalizing", error: null, updated_at: now() } },
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
   if (!claimed) {
     return res.status(202).json({ status: "finalizing", sessionId: s.id });
@@ -1400,7 +1401,8 @@ v1.get(["/v1/files", "/v1/folders"], authApiKey("upload", { rateLimitBucket: "re
       .map((f) => ({ id: f.id, name: f.name, createdAt: f.created_at, updatedAt: f.updated_at }));
     const fileNodes = items.filter((i) => i.type === "file");
     const fileIds = fileNodes.map((f) => f.id);
-    const activeShares = fileIds.length
+    // A link opens the file for anyone, so only keys that may make links get to see them.
+    const activeShares = fileIds.length && req.apiKey.scopes.includes("create_share")
       ? await Share.find({
           file_id: { $in: fileIds },
           revoked_at: null,
@@ -1444,13 +1446,13 @@ v1.get("/v1/files/:id", authApiKey("upload", { rateLimitBucket: "read" }), async
 
     const [job, share] = await Promise.all([
       getVideoJobByFileId(node.id),
-      Share.findOne({
+      req.apiKey.scopes.includes("create_share") ? Share.findOne({
         file_id: node.id,
         revoked_at: null,
         $or: [{ expires_at: null }, { expires_at: { $gt: now() } }],
       })
         .sort({ created_at: -1 })
-        .lean(),
+        .lean() : null,
     ]);
 
     res.json({
@@ -1586,7 +1588,7 @@ v1.post("/v1/files/:id/retry-processing", authApiKey("upload"), async (req, res)
             updated_at: now(),
           },
         },
-        { new: true }
+        { returnDocument: "after" }
       ).lean();
     } else {
       updatedJob = await maybeCreateVideoJob(node, req.apiKey.id, {

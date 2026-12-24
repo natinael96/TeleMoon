@@ -66,10 +66,21 @@ async function validateTokenVersion(decoded) {
   return true;
 }
 
-/** Bearer header, or ?t= query for legacy session downloads. */
+const bearerOf = (req) => req.headers.authorization?.replace(/^Bearer\s+/i, "").trim() || "";
+
+/** The signed-in person behind a session token, or null. Also null once they signed out everywhere. */
+export async function sessionFrom(raw) {
+  try {
+    const decoded = verifySessionToken(raw);
+    return decoded && (await validateTokenVersion(decoded)) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Header only: an address ends up in logs and browser history, so it never carries a session. */
 export async function auth(req, res, next) {
-  const raw =
-    req.headers.authorization?.replace(/^Bearer\s+/i, "") || req.query.t;
+  const raw = bearerOf(req);
   try {
     const decoded = verifySessionToken(raw);
     if (!decoded || !(await validateTokenVersion(decoded))) {
@@ -82,13 +93,12 @@ export async function auth(req, res, next) {
   }
 }
 
-/** Accepts short-lived telemoon:media tokens (L5) or full session tokens for file streaming. */
+/** For file streaming: a session in the header, or a short-lived media token there or in ?t=. */
 export async function authMedia(req, res, next) {
-  const raw =
-    req.headers.authorization?.replace(/^Bearer\s+/i, "") || req.query.t;
+  const inHeader = bearerOf(req);
   try {
-    const decoded = verifyMediaOrSessionToken(raw);
-    if (!decoded || !(await validateTokenVersion(decoded))) {
+    const decoded = verifyMediaOrSessionToken(inHeader || req.query.t);
+    if (!decoded || (!inHeader && decoded.type !== "media") || !(await validateTokenVersion(decoded))) {
       return res.status(401).json({ error: "unauthorized" });
     }
     req.user = decoded;
@@ -129,7 +139,7 @@ export async function requireSessionAuth(req, res, next) {
   if (bearer.startsWith("tm_") || bearer.startsWith("tkt_")) {
     return res.status(403).json({ error: "API keys and upload tickets cannot access this endpoint" });
   }
-  const raw = bearer || req.query.t;
+  const raw = bearer;
   if (!raw) {
     return res.status(401).json({ error: "unauthorized" });
   }
@@ -192,14 +202,26 @@ function checkKeyRateLimit(keyId, bucket = "upload") {
   return { allowed: true };
 }
 
-/** `by` counts per something other than the address, which whoever is calling can make up. */
+/** The caller's address. Only what our own proxy wrote counts; the rest of X-Forwarded-For anyone can make up. */
+export function clientIp(req) {
+  const real = req.headers["x-real-ip"];
+  if (cfg.trustRealIp && typeof real === "string" && real.trim()) return real.trim();
+  const chain = String(req.headers["x-forwarded-for"] || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const hop = cfg.trustProxyHops > 0 && chain[chain.length - Math.min(cfg.trustProxyHops, chain.length)];
+  return hop || req.socket?.remoteAddress || "unknown";
+}
+
+// Forget callers that went quiet, or the maps would grow for as long as the server runs.
+setInterval(() => {
+  const t = Date.now();
+  for (const [k, hits] of keyRateBuckets) if (!hits.length || hits.at(-1) < t - 60_000) keyRateBuckets.delete(k);
+  for (const [k, hits] of ipRateBuckets) if (!hits.length || hits.at(-1) < t - 60 * 60_000) ipRateBuckets.delete(k);
+}, 5 * 60_000).unref();
+
+/** `by` counts per something other than the address. */
 export function rateLimitByIp({ name = "global", max = 60, windowMs = 60_000, by = null } = {}) {
   return (req, res, next) => {
-    const rawIp =
-      String(req.headers["x-forwarded-for"] || req.ip || req.socket?.remoteAddress || "unknown")
-        .split(",")[0]
-        .trim() || "unknown";
-    const bucketKey = `${name}:${by ? by(req) : rawIp}`;
+    const bucketKey = `${name}:${by ? by(req) : clientIp(req)}`;
     const nowMs = Date.now();
     const cutoff = nowMs - windowMs;
     let hits = ipRateBuckets.get(bucketKey);

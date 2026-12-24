@@ -17,7 +17,7 @@ import { pipeline } from "node:stream/promises";
 import bigInt from "big-integer";
 import { cfg } from "./config.js";
 import {
-  now, uid, createFileNode, findVerifiedBlob, getNode, getUserChannelId,
+  now, uid, cleanName, createFileNode, findVerifiedBlob, getNode, getUserChannelId,
   incrementDropLinkUploadCount, Upload, UploadPart,
 } from "./db.js";
 import { isVideoFile } from "./api-db.js";
@@ -29,6 +29,7 @@ import { deleteMessages, normalizeChannelRef, sendDocument, tg } from "./telegra
 import { maybeCreateVideoJob, resetVideoJob } from "./video-jobs.js";
 
 const DISK_MARGIN = 64 * 1024 * 1024;
+const MIN_CHUNK = 64 * 1024 * 1024;
 const OPEN_STATES = ["active", "failed"];
 /** Pause the client once this many finished chunks are waiting on Telegram. */
 const MAX_WAITING_CHUNKS = 2;
@@ -80,12 +81,21 @@ async function receivedSet(id) {
 /* ------------------------------------------------------------- creation */
 
 export async function createUpload(fields) {
+  if (!Number.isSafeInteger(fields.size) || fields.size < 0) throw httpError(400, "size must be a whole number of bytes");
+  if (fields.size > cfg.maxUploadBytes) throw httpError(413, `File exceeds the maximum upload size (${cfg.maxUploadBytes} bytes)`, "TOO_LARGE");
+  fields = { ...fields, name: cleanName(fields.name) || "file" };
   const partSize = Math.min(cfg.uploadPartBytes, cfg.chunkBytes);
-  const chunkSize = Math.floor(cfg.chunkBytes / partSize) * partSize;
+  let chunkSize = Math.floor(cfg.chunkBytes / partSize) * partSize;
 
   const disk = await getDiskStats(cfg.tmpDir).catch(() => null);
-  const needed = Math.min(fields.size, chunkSize) * (encryptionOn() ? 2 : 1); // plus the encrypted copy being sent
-  if (disk?.totalBytes > 0 && fields.size > 0 && disk.freeBytes < needed + DISK_MARGIN) {
+  const copies = encryptionOn() ? 2 : 1; // plus the encrypted copy being sent
+  const lacksRoom = () => disk?.totalBytes > 0 && fields.size > 0 && disk.freeBytes < Math.min(fields.size, chunkSize) * copies + DISK_MARGIN;
+  if (lacksRoom()) {
+    // A small disk gets smaller messages instead of a refusal. While one is being sent, the next ones arrive.
+    const room = (disk.freeBytes - DISK_MARGIN) / (copies + MAX_WAITING_CHUNKS);
+    if (room >= MIN_CHUNK) chunkSize = Math.min(chunkSize, Math.floor(room / partSize) * partSize);
+  }
+  if (lacksRoom()) {
     throw httpError(507, "The server is low on temporary disk space for this upload", "DISK_FULL");
   }
 
@@ -177,7 +187,7 @@ export async function receivePart(req, up) {
     const updated = await Upload.findOneAndUpdate(
       { id: up.id, status: { $in: OPEN_STATES } },
       { $set: { status: "active", error: null, error_code: null, updated_at: now() } },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
     if (!updated) throw httpError(409, "Upload was cancelled or is already closed", "UPLOAD_CLOSED");
 

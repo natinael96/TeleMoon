@@ -3,7 +3,7 @@ import "./_setup.js";
 import assert from "node:assert";
 import http from "node:http";
 import express from "express";
-import telegram from "telegram";
+import telegram from "teleproto";
 import bigInt from "big-integer";
 import { api } from "../src/routes.js";
 import { cfg } from "../src/config.js";
@@ -84,10 +84,10 @@ try {
   assert.equal((await call("GET", "/tg/link", a)).body.state, "started");
   assert.ok(sent[0].message.includes(`@${handles[0]}`), "says which account is being connected");
   const button = sent[0].buttons.rows[0].buttons[0];
-  assert.equal(button.className, "KeyboardButtonRequestPeer");
-  assert.ok(button.peerType.botAdminRights.postMessages);
+  assert.equal(button.type.className, "ButtonTypeRequestPeer");
+  assert.ok(button.type.peerType.botAdminRights.postMessages);
   assert.ok(button.getBytes().length > 0, "Telegram can encode the button");
-  assert.ok(sent[1].buttons.rows[0].buttons[0].url.includes("startchannel"));
+  assert.ok(sent[1].buttons.rows[0].buttons[0].type.url.includes("startchannel"));
 
   // Someone else with the same link gets nowhere.
   await write(666, `/start ${code}`);

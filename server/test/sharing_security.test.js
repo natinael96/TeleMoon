@@ -5,7 +5,7 @@ import fsp from "node:fs/promises";
 import http from "node:http";
 import express from "express";
 import mongoose from "mongoose";
-import telegram from "telegram";
+import telegram from "teleproto";
 import bigInt from "big-integer";
 import { api, shortLinks } from "../src/routes.js";
 import { cfg } from "../src/config.js";
@@ -78,7 +78,7 @@ Object.assign(tg, {
         return m ? { id, message: m.caption, media: m.media || { id } } : undefined;
       });
     },
-    iterDownload: async function* ({ file, offset }) {
+    iterDownload: async function* (file, { offset }) {
       const all = messages.get(file.id).bytes.subarray(Number(offset));
       for (let i = 0; i < all.length; i += 5000) yield all.subarray(i, i + 5000); // pieces that are not whole cipher blocks
     },
@@ -94,7 +94,7 @@ importTiming.pauseMs = 1;
 const suf = String(now()).slice(-8);
 async function person(name) {
   const handle = `${name}_${suf}`;
-  const { data, status } = await req("POST", "/auth/signup", { body: { handle, password: "secret1" } });
+  const { data, status } = await req("POST", "/auth/signup", { body: { handle, password: "secret123" } });
   assert.equal(status, 201);
   await User.updateOne({ id: data.user.id }, { $set: { channel_id: "-100888222111" } });
   resetRateLimitsForTests();
@@ -317,7 +317,7 @@ try {
 
   // People who connected earlier confirm their Telegram once, with their password.
   assert.equal((await req("POST", "/tg/link", { as: ann, body: { purpose: "reset", password: "nope" } })).status, 403);
-  const confirm = await req("POST", "/tg/link", { as: ann, body: { purpose: "reset", password: "secret1" } });
+  const confirm = await req("POST", "/tg/link", { as: ann, body: { purpose: "reset", password: "secret123" } });
   await fromTelegram(501, `/start ${startOf(confirm.data)}`);
   assert.equal((await req("GET", "/tg/link", { as: ann })).data.state, "done");
   r = await req("GET", "/auth/me", { as: ann });
@@ -339,7 +339,7 @@ try {
   assert.equal((await req("GET", "/auth/me", { as: ann })).status, 401, "old sessions end");
   ann.token = twice.find((x) => x.status === 200).data.token;
   assert.equal((await req("GET", "/auth/me", { as: ann })).status, 200);
-  assert.equal((await req("POST", "/auth/login", { body: { handle: ann.handle, password: "secret1" } })).status, 401);
+  assert.equal((await req("POST", "/auth/login", { body: { handle: ann.handle, password: "secret123" } })).status, 401);
   assert.equal((await req("POST", "/auth/login", { body: { handle: ann.handle, password: "newpass1" } })).status, 200);
 
   const g = await forgot(ann.handle);

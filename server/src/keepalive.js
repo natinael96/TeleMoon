@@ -1,3 +1,7 @@
+import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
 import { cfg } from "./config.js";
 import { getSetting, setSetting } from "./db.js";
 
@@ -35,12 +39,9 @@ export function learnPublicUrl(rawUrl) {
   const normalized = normalizePingUrl(rawUrl);
   if (!normalized) return;
 
-  // Don't learn localhost or internal IP addresses as public endpoints
-  if (
-    normalized.includes("localhost") ||
-    normalized.includes("127.0.0.1") ||
-    normalized.includes("0.0.0.0")
-  ) {
+  try {
+    validatePublicHttpUrl(normalized); // whoever sends a request picks its Host header
+  } catch (_) {
     return;
   }
 
@@ -78,14 +79,10 @@ export async function triggerPing() {
   const startTime = Date.now();
 
   try {
-    const res = await fetch(urlToPing, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-        "X-Keep-Alive": "1",
-      },
-      signal: AbortSignal.timeout(15000),
-    });
+    const headers = { Accept: "application/json", "X-Keep-Alive": "1" };
+    const res = target
+      ? await publicRequest(target, { headers, timeoutMs: 15000 })
+      : await fetch(urlToPing, { headers, signal: AbortSignal.timeout(15000) }); // ourselves
 
     const duration = Date.now() - startTime;
     state.lastPingAt = Date.now();
@@ -128,6 +125,16 @@ export function getKeepAliveStatus() {
   };
 }
 
+const privateNets = new net.BlockList();
+for (const [ip, bits] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+  ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
+]) privateNets.addSubnet(ip, bits, "ipv4");
+for (const [ip, bits] of [["::", 96], ["::ffff:0:0", 96], ["64:ff9b::", 96], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]]) {
+  privateNets.addSubnet(ip, bits, "ipv6");
+}
+const isPrivateIp = (ip) => privateNets.check(ip, net.isIPv6(ip) ? "ipv6" : "ipv4");
+
 export function validatePublicHttpUrl(rawUrl, label = "URL") {
   let parsed;
   try {
@@ -135,20 +142,41 @@ export function validatePublicHttpUrl(rawUrl, label = "URL") {
   } catch {
     throw Object.assign(new Error(`Invalid ${label}`), { status: 400 });
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (
     !["http:", "https:"].includes(parsed.protocol) ||
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.|::1$|::ffff:|fc|fd|fe80)/i.test(
-      host
-    )
+    /(^|\.)(localhost|local|internal)$/.test(host) ||
+    (net.isIP(host) && isPrivateIp(host))
   ) {
     throw Object.assign(new Error(`${label} must be a public web address`), { status: 400 });
   }
   return parsed.toString();
+}
+
+/**
+ * A request to an address somebody else chose. The name is looked up once and the connection goes to exactly the
+ * address that was checked, so a public name cannot lead inside. Redirects are not followed. Resolves to { status }.
+ */
+export async function publicRequest(url, { method = "GET", headers = {}, body = null, timeoutMs = 10_000, lookup = dns.lookup } = {}) {
+  const target = new URL(validatePublicHttpUrl(url));
+  const checked = (host, options, cb) =>
+    lookup(host, { ...options, all: true }, (err, found) => {
+      if (err) return cb(err);
+      if (!found.length || found.some((a) => isPrivateIp(a.address))) return cb(new Error(`${host} is not a public address`));
+      options.all ? cb(null, found) : cb(null, found[0].address, found[0].family);
+    });
+  return new Promise((resolve, reject) => {
+    const r = (target.protocol === "https:" ? https : http).request(
+      target,
+      { method, lookup: checked, signal: AbortSignal.timeout(timeoutMs), headers: { ...headers, ...(body ? { "Content-Length": Buffer.byteLength(body) } : {}) } },
+      (res) => {
+        resolve({ status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300 });
+        res.destroy(); // nobody reads the answer
+      }
+    );
+    r.on("error", reject);
+    r.end(body);
+  });
 }
 
 /**
