@@ -15,12 +15,12 @@ There are two ways in. Both end with the same thing: one file in TeleMoon, store
 | Name | Default | Setting | Meaning |
 |---|---|---|---|
 | **Part** | 16 MB | `UPLOAD_PART_BYTES` (max 64 MB) | What a client sends in one request |
-| **Chunk** | 1536 MB (3900 MB on Premium) | `CHUNK_MB` | How much of the original one Telegram message holds |
-| **Segment** | up to 1900 MB (3900 MB on Premium) | `PART_MAX_BYTES` | One playable MP4 cut from a large video |
+| **Chunk** | 1536 MB | `CHUNK_MB` | How much of the original one Telegram message holds |
+| **Segment** | up to 1536 MB | `PART_MAX_BYTES` | One playable MP4 cut from a large video |
 
 Telegram allows 2 GB per message for bots and normal accounts, and 4 GB for Premium. TeleMoon checks the account **the server** is signed in with at startup and never goes above its limit, whatever the settings say. The accounts of your users do not matter. A bot is never Premium.
 
-If `CHUNK_MB` or `PART_MAX_BYTES` is set, that value is used up to the limit. To get the full 4 GB on Premium, remove both or set `CHUNK_MB=3900` and `PART_MAX_BYTES=4089446400`.
+If `CHUNK_MB` or `PART_MAX_BYTES` is set, that value is used up to the limit. To use more than 1.5 GB per message, set `CHUNK_MB` to at most 2000 (4000 on Premium) and leave `PART_MAX_BYTES` unset: it follows.
 
 ## Large videos
 

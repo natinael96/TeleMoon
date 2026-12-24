@@ -1,6 +1,6 @@
 # 🌙 TeleMoon
 
-**Get the app:** [latest release](https://github.com/eyuelkebede20/TeleMoon/releases/latest) (Windows; Android from the first signed release).
+**Get the app:** [latest release](https://github.com/natinael96/TeleMoon/releases/latest) (Windows; Android from the first signed release).
 
 A Google-Drive-style web app whose storage backend is a **private Telegram channel**. Files of any size are split into pieces that fit Telegram (1.5 GB by default), each stored as one channel message; large videos also get playable parts; TeleMoon keeps the folder tree, reassembles parts on download (with HTTP Range support, so video seeking works), and auto-indexes files your friends drop directly into the channel.
 
@@ -9,7 +9,7 @@ Talks **MTProto** (GramJS) — not the Bot HTTP API, which caps transfers at 20/
 ## Setup (10 minutes)
 
 1. **API keys** — sign in at [my.telegram.org](https://my.telegram.org) → *API development tools* → copy `api_id` and `api_hash` into `server/.env` (`cp server/.env.example server/.env`).
-2. **Identity** — either run `npm run login` for a **user session** (recommended: lets the app join `t.me/+…` invite links and list your existing channels; premium → 4 GB parts), or create a **bot** via [@BotFather](https://t.me/BotFather) and add it as channel admin.
+2. **Identity** — either run `npm run login` for a **user session** (recommended: lets the app join `t.me/+…` invite links and list your existing channels; premium → up to 4 GB parts), or create a **bot** via [@BotFather](https://t.me/BotFather) and add it as channel admin.
 3. **Install & run**
    ```bash
    npm install
@@ -30,7 +30,7 @@ Deploy on any always-on Node host (VPS, Railway, Fly, a Pi at home). Needs: a **
 
 ## Bigger parts (4 GB)
 
-Telegram Premium accounts can send 4 GB per message. Run `npm run login`, paste the printed `TG_SESSION` into `.env`, and clear `TG_BOT_TOKEN`. TeleMoon detects Premium at startup. If `CHUNK_MB` or `PART_MAX_BYTES` is set, remove it or raise it (3900 / 4089446400). The session must be an admin of the channel.
+Telegram Premium accounts can send 4 GB per message. Run `npm run login`, paste the printed `TG_SESSION` into `.env`, and clear `TG_BOT_TOKEN`. TeleMoon detects Premium at startup. To use it, set `CHUNK_MB=4000` and leave `PART_MAX_BYTES` unset; the default is 1.5 GB for every account. The session must be an admin of the channel.
 
 ## Honest limitations
 
