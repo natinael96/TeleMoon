@@ -18,7 +18,7 @@ Browser (React/Vite, web/) ── JSON /api ──► Express (server/src)
 - `server/src/access.js` who may do what (owner / editor / viewer), people and "Shared with me". `crypt.js` encryption of Telegram messages. `password-reset.js` reset through the bot. `channel-import.js` finds files that were in the channel before TeleMoon. `activity.js` who did what.
 - `web/src/ShareModal.jsx` people + links. `AccountModal.jsx` security, activity, old files. `ForgotPassword.jsx`. App: `widgets/shared_and_trash.dart`, `widgets/forgot_password.dart`.
 - `server/test/app-server.js` the real API with an in-memory Telegram; `npm run test:app` runs all app tests against it.
-- `docs/CONNECT_AN_APP.md` for apps that store their files here (Senay SMM), with `docs/examples/telemoon-server.ts` and `telemoon-browser.ts` to copy. The API tests import those two files, so keep them free of dependencies and of TypeScript that Node cannot strip.
+- `docs/CONNECT_AN_APP.md` for apps that store their files here (Senay SMM), with `docs/examples/telemoon-server.ts` and `telemoon-browser.ts` and `telemoon.py` to copy. The API tests run all three, so keep them free of dependencies and of TypeScript that Node cannot strip.
 - `CHANGELOG.md` what each release brings, for people.
 - `docs/UPLOADS.md` how uploads work, web and API, with a runnable example. `docs/API_V1.md` API reference.
 - `design-principle.md` (repo root) is the design source of truth — check every UI change against it.
@@ -62,6 +62,7 @@ GET  /shared · DELETE /shared/:id              shared with me; leave
 GET  /nodes/:id/sharing                        {people,links}; PUT /nodes/:id/people {handle,role} · DELETE …/people/:handle
 POST /nodes/:id/share {password?,expiresInSec?,code?} (short address /s/<code>; guessable codes need a password)   link to a file, or a folder as zip · DELETE /shares/:id
 GET  /trash · POST /nodes/:id/restore · DELETE /trash/:id (for good, also in Telegram)
+GET  /api-keys/:id/usage                      what a key did (`getKeyUsage`); with the key itself: /v1/usage
 GET  /activity?before=                         log of the own drive, 180 days
 GET|POST|DELETE /tg/import                     state / start / stop looking for old files in the channel
 POST /auth/forgot {handle} → {url,secret} · POST /auth/reset {secret,code,password}
@@ -125,6 +126,7 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 - 2026-12-24 Removed "Track for sync" from the website: it only saved a note in the browser. A website cannot sync folders; the app does.
 
 - 2026-12-24 API keys: new scope `read` (included in `create_share`, which could already get at the content through a link). `share.postingUrl` (`/api/share/:id/posting/…`) is one fixed address that turns into the posting copy once it exists, because apps save a single link right after the upload. Webhooks are also signed with the hash of the API key, since only the operator knows `WEBHOOK_SECRET`.
+- 2026-12-24 API usage is counted in memory and written every 10 s (`countKeyUse`); a restart may lose the last few. One-request uploads also leave a finished `UploadSession`, so usage lists every upload.
 - 2026-12-24 Posting copies keep vertical videos at 1080×1920; they used to be shrunk to 608×1080.
 - 2026-12-24 Android application id is `com.ethiodeploy.telemoon` (was `com.example.app`, never released). It can never change after the first Android release.
 - 2026-12-24 Staying on Mongoose 8 for now. The open alerts for its MongoDB driver need control of our DNS, or features we do not use (`timeoutMS`, OIDC). A `mongodb://` address avoids the first one; Mongoose 9 fixes all.

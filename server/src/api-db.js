@@ -4,6 +4,8 @@ import {
   now, uid, getNode, isAncestor, createFolderNode, Node,
   ApiKey, ApiKeyDailyUsage, ApiKeyBlob, UploadSession, UploadSessionPart, VideoJob,
 } from "./db.js";
+import { cfg } from "./config.js";
+import { sanitizeVideoError } from "./video-jobs.js";
 
 const EXT_MIME = {
   ".jpg": "image/jpeg",
@@ -275,13 +277,90 @@ export async function getDailyBytesUsed(keyId) {
 }
 
 export async function addDailyBytesUsed(keyId, bytes) {
-  if (!bytes || bytes <= 0) return;
   const t = now();
   await ApiKeyDailyUsage.findOneAndUpdate(
     { key_id: keyId, day_utc: utcDayString(t) },
-    { $inc: { bytes_uploaded: bytes }, $set: { updated_at: t } },
+    { $inc: { bytes_uploaded: Math.max(0, bytes || 0), files: 1 }, $set: { updated_at: t } },
     { upsert: true }
   );
+}
+
+const pendingUse = new Map(); // "keyId|day" -> { requests, errors_count, downloads, link_opens }
+let useTimer = null;
+
+/** Count something a key did. Written every 10 seconds, so that busy keys do not cost a write per request. */
+export function countKeyUse(keyId, field) {
+  if (!keyId) return;
+  const at = `${keyId}|${utcDayString()}`;
+  const counts = pendingUse.get(at) || {};
+  counts[field] = (counts[field] || 0) + 1;
+  pendingUse.set(at, counts);
+  useTimer ||= setTimeout(() => flushKeyUse().catch((e) => console.error("[usage]", e.message)), 10_000).unref();
+}
+
+export async function flushKeyUse() {
+  clearTimeout(useTimer);
+  useTimer = null;
+  const batch = [...pendingUse];
+  pendingUse.clear();
+  await Promise.all(batch.map(([at, counts]) => {
+    const [key_id, day_utc] = at.split("|");
+    return ApiKeyDailyUsage.updateOne({ key_id, day_utc }, { $inc: counts, $set: { updated_at: now() } }, { upsert: true });
+  }));
+}
+
+/** What a key did in the last days, what it stores now, and its uploads, newest first. */
+export async function getKeyUsage(keyId, { days = 30, before = null, limit = 20 } = {}) {
+  const span = Math.max(1, Math.min(Math.floor(Number(days)) || 30, 90));
+  const take = Math.max(1, Math.min(Math.floor(Number(limit)) || 20, 100));
+  const since = now() - (span - 1) * 86_400_000;
+  await flushKeyUse();
+  const [rows, stored, reserved, sessions] = await Promise.all([
+    ApiKeyDailyUsage.find({ key_id: keyId, day_utc: { $gte: utcDayString(since) } }).sort({ day_utc: 1 }).lean(),
+    ApiKeyBlob.aggregate([{ $match: { api_key_id: keyId } }, { $group: { _id: null, bytes: { $sum: "$size" } } }]),
+    getReservedSessionBytesForKey(keyId),
+    UploadSession.find({ api_key_id: keyId, ...(Number(before) ? { created_at: { $lt: Number(before) } } : {}) })
+      .select("id name size status error file_id created_at updated_at").sort({ created_at: -1 }).limit(take).lean(),
+  ]);
+  const fileIds = sessions.map((s) => s.file_id).filter(Boolean);
+  const [jobs, nodes] = await Promise.all([
+    VideoJob.find({ file_id: { $in: fileIds } }, { file_id: 1, status: 1, error: 1 }).lean(),
+    Node.find({ id: { $in: fileIds }, deleted_at: null }, { id: 1, name: 1 }).lean(),
+  ]);
+  const jobOf = new Map(jobs.map((j) => [j.file_id, j]));
+  const nodeOf = new Map(nodes.map((n) => [n.id, n]));
+  const shape = (r) => ({
+    requests: r?.requests || 0, errors: r?.errors_count || 0, files: r?.files || 0,
+    uploadedBytes: r?.bytes_uploaded || 0, downloads: r?.downloads || 0, linkOpens: r?.link_opens || 0,
+  });
+  const byDay = rows.map((r) => ({ day: r.day_utc, ...shape(r) }));
+  const total = shape();
+  for (const d of byDay) for (const k of Object.keys(total)) total[k] += d[k];
+  const today = shape(rows.find((r) => r.day_utc === utcDayString()));
+  return {
+    days: span,
+    today,
+    total,
+    byDay,
+    storedBytes: stored[0]?.bytes || 0,
+    limits: { bytesPerDay: cfg.apiKeyMaxBytesPerDay, bytesLeftToday: Math.max(0, cfg.apiKeyMaxBytesPerDay - today.uploadedBytes - reserved) },
+    uploads: sessions.map((s) => {
+      const node = nodeOf.get(s.file_id);
+      const job = jobOf.get(s.file_id);
+      return {
+        sessionId: s.id,
+        fileId: node ? s.file_id : null,
+        name: node?.name || s.name,
+        size: s.size,
+        status: s.status === "completed" && !node ? "deleted" : s.status,
+        processing: node && job ? job.status : "none",
+        error: s.error || (node && job?.error ? sanitizeVideoError(job.error) : null),
+        createdAt: s.created_at,
+        updatedAt: s.updated_at,
+      };
+    }),
+    nextBefore: sessions.length === take ? sessions.at(-1).created_at : null,
+  };
 }
 
 /* ==========================================================================

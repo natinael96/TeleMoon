@@ -258,6 +258,8 @@ try {
   );
   receiver.close();
   const sdk = teleMoon({ url: baseUrl.replace("/api", ""), key: rawKey });
+  const made = (await sdk.usage()).uploads.find((u) => u.fileId === file1Id);
+  assert.deepEqual([made.status, made.processing], ["completed", "done"], "usage shows the video's state");
   assert.equal(sdk.isFromTeleMoon(hook.body, hook.signature), true);
   assert.equal(sdk.isFromTeleMoon(`${hook.body} `, hook.signature), false);
   assert.equal(sdk.isFromTeleMoon(hook.body, undefined), false);

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "./api.js";
 import { XIcon, ServerIcon } from "./icons.jsx";
 
-const fmtBytes = (n) => {
+export const fmtBytes = (n) => {
   if (!n && n !== 0) return "—";
   if (n === 0) return "0 B";
   const u = ["B", "KB", "MB", "GB", "TB"];

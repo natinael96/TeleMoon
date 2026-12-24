@@ -88,6 +88,7 @@ export const api = {
   deleteDropLink: (id) => j("DELETE", `/api/drop-links/${id}`),
   getApiKeys: () => j("GET", "/api/api-keys"),
   createApiKey: (b) => j("POST", "/api/api-keys", b),
+  getApiKeyUsage: (id, before) => j("GET", `/api/api-keys/${id}/usage${before ? `?before=${before}` : ""}`),
   revokeApiKey: (id) => j("DELETE", `/api/api-keys/${id}`),
   hostCheck: () => j("GET", "/api/admin/host-check"),
   ping: () => j("GET", "/api/ping"),

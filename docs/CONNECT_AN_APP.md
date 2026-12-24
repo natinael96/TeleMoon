@@ -9,7 +9,16 @@ browser ──4. "done"──────────────► your server
                                    your server saves the file id and the link
 ```
 
-Two files do the work. Copy them into your project: [`telemoon-server.ts`](examples/telemoon-server.ts) and [`telemoon-browser.ts`](examples/telemoon-browser.ts). They have no dependencies, and TeleMoon's own tests run them.
+Copy the file that fits your app. None of them needs anything installed, and TeleMoon's own tests run them.
+
+| Your app | Copy | Read |
+|---|---|---|
+| Website with a Node server (Hono, Express, Next.js) | [`telemoon-server.ts`](examples/telemoon-server.ts) and [`telemoon-browser.ts`](examples/telemoon-browser.ts) | All of this page |
+| Python server, script or AI job | [`telemoon.py`](examples/telemoon.py) | Steps 1, 4 and 7, and [Python](#python) |
+| Flutter, Android, iOS or desktop | Port the browser file: the same five requests | [How uploads work](UPLOADS.md#larger-files-an-upload-session) |
+| Anything else | Plain HTTP requests | [API reference](API_V1.md) |
+
+**Never put the API key in a website, a phone app or a public repo.** Whoever has it can delete everything in its folder. Let your server start the upload and hand out the ticket.
 
 ## 1. Set up
 
@@ -17,7 +26,7 @@ Two files do the work. Copy them into your project: [`telemoon-server.ts`](examp
 2. Put it in your server's settings: `TELEMOON_URL=https://your-telemoon` and `TELEMOON_KEY=tm_live_...`.
 3. On the TeleMoon server, add your web app's address to `CORS_ALLOWED_ORIGINS` (comma separated, no `/` at the end) and restart it. Without this browsers cannot upload.
 
-Use a second key with its own folder for development.
+Make **one key per app**, and another for development. Then each app has its own folder and its own usage, and you can turn one off without breaking the others.
 
 ## 2. On your server
 
@@ -99,6 +108,47 @@ app.post('/hooks/telemoon', async (c) => {
 ## 6. Deleting
 
 `files.remove(fileId)` deletes the file, its copies and links for good, also from Telegram. Call it when a post or client is deleted. If someone moves a file to the trash in TeleMoon, its links stop working too.
+
+## 7. Usage and what happened to each upload
+
+In TeleMoon, open **API Keys** and press **Usage** next to a key: requests, files, downloads and links opened, today and over 30 days, how much it stores, and every upload with its state. Your app can ask for the same:
+
+```ts
+const { today, limits, uploads } = await files.usage();
+if (limits.bytesLeftToday < 5e9) warnTheAdmin();
+const problems = uploads.filter((u) => u.status === 'failed' || u.processing === 'failed');
+```
+
+| `status` | Meaning |
+|---|---|
+| `active` | Parts are still coming in |
+| `finalizing` | All parts are here; TeleMoon is storing the file |
+| `completed` | Stored |
+| `failed` | Storing failed, see `error`. The same upload can be finished again for 24 hours |
+| `aborted`, `expired` | Cancelled, or not finished in time |
+| `deleted` | It was stored and has been deleted since |
+
+| `processing` (videos) | Meaning |
+|---|---|
+| `none` | Not a video |
+| `queued`, `probing`, `splitting`, `uploading` | Being prepared |
+| `done` | Ready to post |
+| `failed`, `unavailable`, `too_large` | The original is safe, but there is no posting copy |
+
+A failed video can be tried again with `POST /api/v1/files/:id/retry-processing`.
+
+## Python
+
+```python
+from telemoon import TeleMoon
+
+moon = TeleMoon("https://your-telemoon", os.environ["TELEMOON_KEY"])
+stored = moon.upload("video.mp4", folder="cameras/7")    # any size, in parts, with retries
+moon.download(stored["file"]["id"], "copy.mp4")
+print(moon.usage()["today"])
+```
+
+It also works from the command line: `python telemoon.py upload video.mp4 cameras/7`.
 
 ## Before real clients
 

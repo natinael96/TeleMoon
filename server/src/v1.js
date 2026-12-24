@@ -14,7 +14,7 @@ import {
 import {
   addDailyBytesUsed, countActiveSessionsForKey, createApiKey,
   createUploadSessionRecord, findApiKeyBlob, getDailyBytesUsed,
-  getReservedSessionBytesForKey, getUploadSession, getVideoJobByFileId, inferMime,
+  getKeyUsage, getReservedSessionBytesForKey, getUploadSession, getVideoJobByFileId, inferMime,
   isNodeInsideRoot, isVideoFile, listApiKeys, listUploadSessionParts,
   resolveFolderPathUnderRoot, revokeApiKey, sanitizeFileName, saveApiKeyBlob, sha256Hex,
   upsertUploadSessionPart,
@@ -667,6 +667,15 @@ v1.delete("/api-keys/:id", requireSessionAuth, async (req, res) => {
   }
 });
 
+v1.get("/api-keys/:id/usage", requireSessionAuth, async (req, res) => {
+  try {
+    if (!(await ApiKey.exists({ id: req.params.id, user_id: req.user.id }))) return bad(res, 404, "API key not found");
+    res.json(await getKeyUsage(req.params.id, req.query));
+  } catch (e) {
+    bad(res, 500, e.message);
+  }
+});
+
 v1.delete("/shares/:id", requireSessionAuth, async (req, res) => {
   const share = await Share.findOne({ id: req.params.id }).lean();
   const result = await revokeShare(req.params.id, req.user.id);
@@ -749,6 +758,14 @@ v1.get("/v1/me", authApiKey(null, { rateLimitBucket: "read" }), async (req, res)
         bytesLeftToday: Math.max(0, cfg.apiKeyMaxBytesPerDay - used - reserved),
       },
     });
+  } catch (e) {
+    bad(res, 500, e.message);
+  }
+});
+
+v1.get("/v1/usage", authApiKey(null, { rateLimitBucket: "read" }), async (req, res) => {
+  try {
+    res.json(await getKeyUsage(req.apiKey.id, req.query));
   } catch (e) {
     bad(res, 500, e.message);
   }
@@ -1304,6 +1321,14 @@ v1.post("/v1/upload", rejectBrowserCors, authApiKey("upload"), async (req, res) 
       generatePostingCopy,
     });
     await addDailyBytesUsed(req.apiKey.id, received);
+    // Kept like a finished session, so that usage lists every upload of a key.
+    const t = now();
+    await createUploadSessionRecord({
+      id: uid(), api_key_id: req.apiKey.id, user_id: req.apiUser.id, folder_id: folderId,
+      name: node.name, size: received, mime, part_size: Math.max(received, 1), total_parts: 1, server_sha256: serverHash,
+      ticket_hash: sha256Hex(crypto.randomBytes(32)), ticket_expires_at: t, expires_at: t,
+      status: "completed", file_id: node.id, share_id: shareId, created_at: t, updated_at: t,
+    });
 
     res.status(201).json({
       ok: true,

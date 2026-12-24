@@ -17,8 +17,9 @@ App versions count up by themselves, so a release is named after its first two n
 **For your own apps**
 
 - API keys can download files, and `GET /api/v1/me` checks a key.
+- See what each key did: requests, files, downloads, storage, and the state of every upload.
 - One link for posting: `share.postingUrl` gives the version of a video that Instagram and TikTok accept.
-- Ready-made client code and a guide: [Use TeleMoon as the file storage of your app](docs/CONNECT_AN_APP.md).
+- Ready-made client code for TypeScript and Python, and a guide: [Use TeleMoon as the file storage of your app](docs/CONNECT_AN_APP.md).
 - Fixed: vertical videos lost quality in the copy made for posting.
 - Fixed: a one-request upload with a wrong option was refused but stored anyway, and looking at a missing folder created it.
 

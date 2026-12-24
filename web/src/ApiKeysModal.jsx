@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
+import ApiUsage from "./ApiUsage.jsx";
 import { XIcon, KeyIcon, TrashIcon } from "./icons.jsx";
 
 export default function ApiKeysModal({ onClose }) {
@@ -12,6 +13,7 @@ export default function ApiKeysModal({ onClose }) {
   const [canShare, setCanShare] = useState(true);
   const [creating, setCreating] = useState(false);
   const [newRawKey, setNewRawKey] = useState("");
+  const [openKey, setOpenKey] = useState(null);
   const [copied, setCopied] = useState(false);
 
   const load = async () => {
@@ -155,15 +157,16 @@ export default function ApiKeysModal({ onClose }) {
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",
+                    flexWrap: "wrap",
                     gap: 12,
                     padding: "10px 12px",
                     border: "1px solid var(--line)",
                     borderRadius: 10,
                     background: "var(--panel-2)",
-                    opacity: k.revokedAt ? 0.55 : 1,
+                    opacity: k.revokedAt && openKey !== k.id ? 0.55 : 1,
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
+                  <div style={{ minWidth: 0, flex: "1 1 200px" }}>
                     <div style={{ fontWeight: 600, fontSize: "0.92rem" }}>
                       {k.name}{" "}
                       {k.revokedAt && <span className="mono" style={{ color: "var(--danger)" }}>· revoked</span>}
@@ -175,11 +178,15 @@ export default function ApiKeysModal({ onClose }) {
                       created {fmtDate(k.createdAt)} · last used {fmtDate(k.lastUsedAt)}
                     </div>
                   </div>
+                  <button type="button" className="btn" aria-expanded={openKey === k.id} onClick={() => setOpenKey(openKey === k.id ? null : k.id)}>
+                    {openKey === k.id ? "Hide usage" : "Usage"}
+                  </button>
                   {!k.revokedAt && (
                     <button type="button" className="ghost danger" onClick={() => revoke(k.id)} title="Revoke API key">
                       <TrashIcon />
                     </button>
                   )}
+                  {openKey === k.id && <ApiUsage keyId={k.id} />}
                 </div>
               ))}
             </div>

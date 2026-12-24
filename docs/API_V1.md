@@ -31,6 +31,14 @@ A key without `create_share` keeps every upload private: no links are made.
 `GET /api/v1/me` (any scope)
 - Returns `{ key: { name, scopes, rootFolderPath }, storage: { online, channelConnected }, limits: { maxUploadBytes, directUploadMaxBytes, partSize, requestsPerMinute, openSessions, bytesPerDay, bytesLeftToday } }`.
 
+### 0b. Usage
+`GET /api/v1/usage` (any scope)
+- Query: `days` (1–90, default 30), `limit` (uploads per page, 1–100, default 20), `before` (from `nextBefore`, for older uploads).
+- Returns `{ days, today, total, byDay, storedBytes, limits: { bytesPerDay, bytesLeftToday }, uploads, nextBefore }`.
+- `today`, `total` and each `byDay` entry have `requests`, `errors` (requests answered with 4xx or 5xx), `files`, `uploadedBytes`, `downloads` (with the key) and `linkOpens` (links this key made). Days are in UTC.
+- `uploads`: `{ sessionId, fileId, name, size, status, processing, error, createdAt, updatedAt }`, newest first. The states are explained in [CONNECT_AN_APP.md](CONNECT_AN_APP.md#7-usage-and-what-happened-to-each-upload).
+- Counted from 24 December 2026. Requests made with an upload ticket (parts, progress) are not counted, and up to 10 seconds of counts can be lost when the server restarts.
+
 ### 1. List Folders & Files
 `GET /api/v1/files` (alias `GET /api/v1/folders`)
 - Query: `folderPath` (optional relative path under key's root folder).

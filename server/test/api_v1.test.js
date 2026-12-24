@@ -668,8 +668,49 @@ try {
   assert.ok(fresh.expiresAt > Date.now());
   assert.equal((await fetch(stored.share.postingUrl)).status, 404);
   assert.equal((await fetch(fresh.postingUrl)).status, 200);
+  // Usage: what the key did, and every upload with its state
+  const use = await sdk.usage();
+  assert.equal(use.today.files, 2);
+  assert.equal(use.today.uploadedBytes, photo.length + 3);
+  assert.equal(use.storedBytes, photo.length + 3);
+  assert.equal(use.today.downloads, 2);
+  assert.equal(use.today.linkOpens, 2, "opened twice; the replaced link does not count");
+  assert.equal(use.today.errors, 2, "the two refused uploads");
+  assert.ok(use.today.requests >= 8);
+  assert.deepEqual(use.total, use.today);
+  assert.equal(use.limits.bytesLeftToday, cfg.apiKeyMaxBytesPerDay - photo.length - 3);
+  assert.deepEqual(use.uploads.map((u) => [u.name, u.status]), [["never.jpg", "aborted"], ["ማስታወሻ.txt", "completed"], ["ኬክ 1.jpg", "completed"]]);
+  const firstPage = await sdk.usage({ limit: 1, days: 7 });
+  const nextPage = await sdk.usage({ limit: 1, before: firstPage.nextBefore });
+  assert.deepEqual([firstPage.uploads[0].name, nextPage.uploads[0].name], ["never.jpg", "ማስታወሻ.txt"]);
+  const usageUrl = `/api-keys/${smmKey.apiKey.id}/usage`;
+  assert.equal((await req("GET", usageUrl, null, { Authorization: `Bearer ${adminToken}` })).data.today.files, 2);
+  assert.equal((await req("GET", usageUrl, null, { Authorization: `Bearer ${user2Token}` })).status, 404, "someone else's key");
+  assert.equal((await req("GET", usageUrl, null, smmHdr)).status, 403);
+
+  // The Python client
+  const python = process.platform === "win32" ? "python" : "python3";
+  const pyDir = path.join(testTmpRoot, "py");
+  await fsp.mkdir(pyDir, { recursive: true });
+  const clip = crypto.randomBytes(1024 * 1024 + 77);
+  await fsp.writeFile(path.join(pyDir, "in.bin"), clip);
+  const py = async (...args) => JSON.parse((await execFileAsync(python, [path.resolve("docs/examples/telemoon.py"), ...args], {
+    cwd: pyDir, timeout: 60_000, env: { ...process.env, TELEMOON_URL: origin, TELEMOON_KEY: smmKey.rawKey, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" },
+  })).stdout);
+  const pyUp = await py("upload", "in.bin", "client-7");
+  assert.equal(pyUp.file.sha256, sha256Hex(clip));
+  await py("download", pyUp.file.id, "out.bin");
+  assert.ok((await fsp.readFile(path.join(pyDir, "out.bin"))).equals(clip));
+  assert.equal((await py("files", "client-7")).files.length, 1);
+  assert.equal((await py("usage")).today.files, 3);
+  assert.equal((await py("remove", pyUp.file.id)).ok, true);
+
   await sdk.remove(smmFile);
   await sdk.remove(smmFile);
+  const after = await sdk.usage();
+  assert.equal(after.uploads.at(-1).status, "deleted");
+  assert.equal(after.uploads.at(-1).fileId, null);
+  assert.equal(after.storedBytes, 3, "deleted files no longer count as stored");
   assert.equal((await fetch(fresh.postingUrl)).status, 404);
 
   resetRateLimitsForTests();

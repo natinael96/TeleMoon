@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 import { cfg } from "./config.js";
 import { User, UploadSession } from "./db.js";
-import { findApiKeyByRawKey, sha256Hex, touchApiKeyLastUsed } from "./api-db.js";
+import { countKeyUse, findApiKeyByRawKey, sha256Hex, touchApiKeyLastUsed } from "./api-db.js";
 
 export function sign(user) {
   return jwt.sign(
@@ -250,6 +250,9 @@ export function authApiKey(requiredScope = null, { rateLimitBucket = "upload", s
       if (!apiKey || apiKey.revoked_at) {
         return res.status(401).json({ error: "Invalid or revoked API key" });
       }
+
+      countKeyUse(apiKey.id, "requests");
+      res.on("finish", () => { if (res.statusCode >= 400) countKeyUse(apiKey.id, "errors_count"); });
 
       const scopes = apiKey.scopes || [];
       // A key that can make public links can already get at the content, so it may read too.
