@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { api, token, savedUser, refreshMediaToken, clearMediaToken } from "./api.js";
-import Auth from "./Auth.jsx";
-import Connect from "./Connect.jsx";
-import Drive from "./Drive.jsx";
-import DropUpload from "./DropUpload.jsx";
 import { Crescent } from "./icons.jsx";
+
+// Each visitor needs one of these, not all four.
+const Auth = lazy(() => import("./Auth.jsx"));
+const Connect = lazy(() => import("./Connect.jsx"));
+const Drive = lazy(() => import("./Drive.jsx"));
+const DropUpload = lazy(() => import("./DropUpload.jsx"));
 
 function getDropCodeFromUrl() {
   const path = window.location.pathname || "";
@@ -24,6 +26,10 @@ function getDropCodeFromUrl() {
 }
 
 export default function App() {
+  return <Suspense fallback={<div className="boot"><Crescent /></div>}><Screens /></Suspense>;
+}
+
+function Screens() {
   const [dropCode, setDropCode] = useState(() => getDropCodeFromUrl());
   const [user, setUser] = useState(() => {
     const u = token.get() ? savedUser.get() : null;
@@ -96,8 +102,8 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
-    refreshStatus();
-    refreshMediaToken().catch(() => {});
+    // The media token first: pictures and previews need it as soon as the drive shows.
+    refreshMediaToken().catch(() => {}).then(refreshStatus);
     const timer = setInterval(() => {
       refreshMediaToken().catch(() => {});
     }, 10 * 60 * 1000);

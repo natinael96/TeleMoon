@@ -103,7 +103,7 @@ function Security({ user }) {
         <form className="field-row" onSubmit={change}>
           <input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} placeholder="Current password" aria-label="Current password" autoComplete="current-password" />
           <input type="password" value={next} onChange={(e) => setNext(e.target.value)} placeholder="New password" aria-label="New password" minLength={6} autoComplete="new-password" />
-          <button className="btn" disabled={!current || next.length < 6}>Change</button>
+          <button className="btn" disabled={!current || next.length < 8}>Change</button>
         </form>
       </section>
       {msg && <p role="status">{msg}</p>}

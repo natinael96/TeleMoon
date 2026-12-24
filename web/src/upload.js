@@ -201,7 +201,7 @@ export async function chunkedUpload({ base, headers, onReply = () => {}, body, f
       }
     }
     speed.reset();
-    for (;;) {
+    for (let pause = 250; ; pause = Math.min(pause * 1.6, 1500)) { // small files are stored almost at once
       check();
       const s = await retry(() => call("GET", url));
       if (s.status === "completed") {
@@ -210,7 +210,7 @@ export async function chunkedUpload({ base, headers, onReply = () => {}, body, f
       }
       if (s.status === "failed") throw toError(0, { error: s.error, code: s.errorCode }, "Upload failed");
       onProgress({ loaded: file.size, stored: s.savedBytes ?? s.storedBytes ?? 0, total: file.size, speed: speed(s.savedBytes ?? 0), phase: "saving" });
-      await sleep(1500);
+      await sleep(pause);
     }
   } catch (e) {
     if (e.cancelled) {
