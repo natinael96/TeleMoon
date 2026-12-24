@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 if (process.env.NODE_ENV !== "test") {
-  dotenv.config();
-  dotenv.config({ path: path.resolve(__dirname, "../.env") });
+  dotenv.config({ quiet: true });
+  dotenv.config({ quiet: true, path: path.resolve(__dirname, "../.env") });
 }
 
 const WEAK_SECRETS = new Set([
@@ -62,15 +62,19 @@ const adminHandles = String(process.env.ADMIN_HANDLES || "")
 
 /**
  * Telegram's per-message ceiling depends on the account the server is signed in with:
- * 2 GB for bots and normal accounts, 4 GB for Premium. We stay ~100 MB under each.
+ * 4000 pieces of 512 KB for bots and normal accounts (2 GB), 8000 for Premium (4 GB). Encryption adds nothing.
+ * See upload_max_fileparts_* in https://core.telegram.org/api/config
  */
-export const NORMAL_MESSAGE_BYTES = 1900 * MB;
-export const PREMIUM_MESSAGE_BYTES = 3900 * MB;
+export const NORMAL_MESSAGE_BYTES = 4000 * 512 * KB;
+export const PREMIUM_MESSAGE_BYTES = 8000 * 512 * KB;
+/** What we put in one message unless CHUNK_MB says otherwise, whatever the account allows. */
+export const DEFAULT_MESSAGE_BYTES = 1536 * MB;
 
 function messageLimits(premium) {
   const ceiling = premium ? PREMIUM_MESSAGE_BYTES : NORMAL_MESSAGE_BYTES;
-  const partMaxBytes = Math.max(10 * MB, Math.min(num(process.env.PART_MAX_BYTES, ceiling), ceiling));
-  const wanted = num(process.env.CHUNK_MB, premium ? ceiling / MB : 1536) * MB;
+  const wanted = num(process.env.CHUNK_MB, DEFAULT_MESSAGE_BYTES / MB) * MB;
+  const partMax = num(process.env.PART_MAX_BYTES, Math.max(wanted, DEFAULT_MESSAGE_BYTES));
+  const partMaxBytes = Math.max(10 * MB, Math.min(partMax, ceiling));
   return { chunkBytes: Math.max(MB, Math.min(wanted, partMaxBytes)), partMaxBytes };
 }
 
@@ -94,6 +98,9 @@ export const cfg = {
 
   // Pieces of one file sent to Telegram at the same time. One at a time waits a full round trip per 512 KB.
   tgUploadWorkers: Math.max(1, Math.min(num(process.env.TG_UPLOAD_WORKERS, 8), 16)),
+
+  // Most pieces of one download asked for side by side (512 KB each).
+  tgDownloadWorkers: Math.max(1, Math.min(num(process.env.TG_DOWNLOAD_WORKERS, 4), 8)),
 
   // Storage chunking. Both limits are recalculated by applyAccountTier() after sign-in.
   premium: false,
@@ -133,6 +140,10 @@ export const cfg = {
   dropMaxFilesPerLink: Math.max(1, num(process.env.DROP_MAX_FILES_PER_LINK, 100)),
   dropMaxBytes: Math.max(MB, num(process.env.DROP_MAX_BYTES, 20 * GB)),
   adminHandles,
+
+  // Whose address a request counts for. Railway writes X-Real-IP itself; elsewhere, how many proxies stand in front.
+  trustRealIp: Boolean(process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_PROJECT_ID),
+  trustProxyHops: Math.max(0, Math.floor(num(process.env.TRUST_PROXY_HOPS, process.env.NODE_ENV === "production" ? 1 : 0))),
 
   // Video processing worker
   ffmpegPath: (process.env.FFMPEG_PATH || "ffmpeg").trim(),
