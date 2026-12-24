@@ -6,10 +6,13 @@ import 'package:path/path.dart' as p;
 import '../api_service.dart';
 import '../sync/sync_engine.dart';
 import '../sync/sync_setup.dart';
+import 'drive_actions.dart' show progressLine;
 import 'track_folder.dart';
 
 class SyncDialog extends StatefulWidget {
   const SyncDialog({super.key});
+
+  static bool isOpen = false;
 
   @override
   State<SyncDialog> createState() => _SyncDialogState();
@@ -25,8 +28,16 @@ class _SyncDialogState extends State<SyncDialog> {
   @override
   void initState() {
     super.initState();
+    SyncDialog.isOpen = true;
     _loadSyncPath();
     _loadAvailableFolders();
+  }
+
+  @override
+  void dispose() {
+    SyncDialog.isOpen = false;
+    _pathController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadSyncPath() async {
@@ -225,10 +236,10 @@ class _SyncDialogState extends State<SyncDialog> {
                         IconButton(
                           tooltip: 'Choose a folder',
                           icon: Icon(Icons.folder_open, color: mutedColor, size: 20),
-                          onPressed: isSyncing ? null : _browseFolder,
+                          onPressed: _browseFolder,
                         ),
                         OutlinedButton(
-                          onPressed: isSyncing ? null : _applyFolder,
+                          onPressed: _applyFolder,
                           child: const Text('Set', style: TextStyle(fontSize: 13)),
                         ),
                       ],
@@ -256,7 +267,7 @@ class _SyncDialogState extends State<SyncDialog> {
                           children: [
                             Text('Keep in sync', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: textColor)),
                             Text(
-                              'Syncs by itself while TeleMoon is open. Everything tracked is copied to this device.',
+                              '${Platform.isWindows ? 'Syncs by itself, also when this window is closed.' : 'Syncs by itself while TeleMoon is open.'} Everything tracked is copied to this device.',
                               style: TextStyle(fontSize: 11, color: mutedColor),
                             ),
                           ],
@@ -482,8 +493,14 @@ class _SyncDialogState extends State<SyncDialog> {
                                 style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14, color: textColor),
                               ),
                               const SizedBox(height: 2),
+                              if (state.transfer case final t?) ...[
+                                LinearProgressIndicator(value: t.total == 0 ? null : t.done / t.total, minHeight: 2, color: moonColor, backgroundColor: lineColor),
+                                const SizedBox(height: 4),
+                              ],
                               Text(
-                                state.lastSyncTime != null
+                                state.transfer != null
+                                    ? '${state.transfer!.saving ? 'saving to Telegram · ' : ''}${progressLine(state.transfer!.done, state.transfer!.total, state.transfer!.speed)}'
+                                    : state.lastSyncTime != null
                                     ? 'Last synced: ${state.lastSyncTime!.hour.toString().padLeft(2, '0')}:${state.lastSyncTime!.minute.toString().padLeft(2, '0')}:${state.lastSyncTime!.second.toString().padLeft(2, '0')}'
                                     : 'Not synced yet',
                                 style: GoogleFonts.jetBrainsMono(fontSize: 11, color: mutedColor),
@@ -491,12 +508,12 @@ class _SyncDialogState extends State<SyncDialog> {
                             ],
                           ),
                         ),
+                        if (isSyncing) ...[
+                          IconButton(tooltip: 'Pause', icon: Icon(Icons.pause, color: mutedColor), onPressed: SyncEngine.instance.pause),
+                          const SizedBox(width: 4),
+                        ],
                         ElevatedButton.icon(
-                          onPressed: isSyncing
-                              ? null
-                              : () async {
-                                  await SyncEngine.instance.sync();
-                                },
+                          onPressed: isSyncing ? null : () => SyncEngine.instance.sync(),
                           icon: isSyncing
                               ? SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: isDark ? const Color(0xFF241D0E) : Colors.white))
                               : const Icon(Icons.sync, size: 16),

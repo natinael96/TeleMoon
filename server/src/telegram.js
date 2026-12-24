@@ -4,12 +4,14 @@
 import telegram from "telegram";
 import sessionsMod from "telegram/sessions/index.js";
 import eventsMod from "telegram/events/index.js";
+import fsp from "node:fs/promises";
 import bigInt from "big-integer";
 import { applyAccountTier, cfg } from "./config.js";
 import {
   createFileNode, getSetting, setSetting,
-  saveTgEntity, getTgEntity, escapeRegex, User,
+  saveTgEntity, getTgEntity, escapeRegex, User, Chunk, Node,
 } from "./db.js";
+import { encryptionOn, forgetKeys, openerFor, rememberKey, sealFile } from "./crypt.js";
 import { emitSyncChange } from "./sync.js";
 
 const { TelegramClient, Api } = telegram;
@@ -602,6 +604,77 @@ export async function resolvePeer(refOrEntity, { requireFullEntity = false } = {
   );
 }
 
+/**
+ * Puts a file someone posted in the channel into the drive (only where it is, nothing is downloaded).
+ * Resolves to true when it was new; TeleMoon's own messages and files already in the drive are left alone.
+ */
+export async function indexPost(m, { cleanCid, channelId, ownerId, parentId = "root" }) {
+  const doc = m.media?.document;
+  const photo = m.media?.photo;
+  if (!doc && !photo) return false;
+  if ((m.message || "").startsWith("tm1;")) return false;
+  if (doc?.attributes?.some((a) => a.className === "DocumentAttributeSticker")) return false;
+
+  let name;
+  let size = 0;
+  let mime = null;
+
+  if (doc) {
+    const fnAttr = doc.attributes?.find(
+      (a) => a.className === "DocumentAttributeFilename"
+    );
+    name = fnAttr?.fileName;
+    if (!name) {
+      const audioAttr = doc.attributes?.find(
+        (a) => a.className === "DocumentAttributeAudio"
+      );
+      if (audioAttr?.title) {
+        name = `${audioAttr.performer ? audioAttr.performer + " - " : ""}${audioAttr.title}`;
+        const ext = doc.mimeType?.includes("ogg") ? ".ogg" : doc.mimeType?.includes("mp3") ? ".mp3" : ".m4a";
+        if (!name.endsWith(ext)) name += ext;
+      } else if (doc.attributes?.some((a) => a.className === "DocumentAttributeVideo")) {
+        name = `video_${m.id}.mp4`;
+      } else {
+        const ext = doc.mimeType ? `.${doc.mimeType.split("/")[1] || "bin"}` : "";
+        name = `telegram_${m.id}${ext}`;
+      }
+    }
+    size = Number(doc.size?.toString?.() ?? doc.size);
+    mime = doc.mimeType || null;
+  } else if (photo) {
+    const sizes = photo.sizes || [];
+    const large = sizes[sizes.length - 1];
+    size = Number(large?.size || Math.max(0, ...(large?.sizes || [])) || (large?.w && large?.h ? Math.round(large.w * large.h * 0.3) : 100000));
+    mime = "image/jpeg";
+    const caption = (m.message || "").trim().slice(0, 40).replace(/[/\\]/g, "-");
+    name = caption ? `${caption}_${m.id}.jpg` : `photo_${m.id}.jpg`;
+  }
+
+  name = String(name || `telegram_${m.id}`).replace(/[/\\]/g, "-").trim() || `telegram_${m.id}`;
+  if (!size || isNaN(size)) return false;
+
+  const telegramPostKey = `${cleanCid}:${m.id}`;
+  if (await Node.exists({ telegram_post_key: telegramPostKey })) return false;
+  // Older versions did not write that key down, but the message is in the chunk map.
+  if (await Chunk.exists({ msg_id: m.id, channel_id: { $in: [channelId, cleanCid, `-100${cleanCid}`, `-${cleanCid}`] } })) return false;
+  try {
+    const { node } = await createFileNode({
+      parentId,
+      name,
+      size,
+      mime,
+      ownerId,
+      parts: [{ msg_id: m.id, size, channel_id: channelId }],
+      telegramPostKey,
+    });
+    console.log(`[indexer] +${node?.name || name} (${size} B) from post ${m.id} (owner: ${ownerId || "system"})`);
+    return true;
+  } catch (dupErr) {
+    if (dupErr?.code === 11000) return false; // the same post arrived twice at once
+    throw dupErr;
+  }
+}
+
 async function onChannelPost(ev) {
   try {
     const m = ev.message;
@@ -639,71 +712,12 @@ async function onChannelPost(ev) {
       return;
     }
 
-    const doc = m.media?.document;
-    const photo = m.media?.photo;
-    if (!doc && !photo) return;
-    if ((m.message || "").startsWith("tm1;")) return;
-    if (doc?.attributes?.some((a) => a.className === "DocumentAttributeSticker")) return;
-
-    let name;
-    let size = 0;
-    let mime = null;
-
-    if (doc) {
-      const fnAttr = doc.attributes?.find(
-        (a) => a.className === "DocumentAttributeFilename"
-      );
-      name = fnAttr?.fileName;
-      if (!name) {
-        const audioAttr = doc.attributes?.find(
-          (a) => a.className === "DocumentAttributeAudio"
-        );
-        if (audioAttr?.title) {
-          name = `${audioAttr.performer ? audioAttr.performer + " - " : ""}${audioAttr.title}`;
-          const ext = doc.mimeType?.includes("ogg") ? ".ogg" : doc.mimeType?.includes("mp3") ? ".mp3" : ".m4a";
-          if (!name.endsWith(ext)) name += ext;
-        } else if (doc.attributes?.some((a) => a.className === "DocumentAttributeVideo")) {
-          name = `video_${m.id}.mp4`;
-        } else {
-          const ext = doc.mimeType ? `.${doc.mimeType.split("/")[1] || "bin"}` : "";
-          name = `telegram_${m.id}${ext}`;
-        }
-      }
-      size = Number(doc.size?.toString?.() ?? doc.size);
-      mime = doc.mimeType || null;
-    } else if (photo) {
-      const sizes = photo.sizes || [];
-      const large = sizes[sizes.length - 1];
-      size = Number(large?.size || (large?.w && large?.h ? Math.round(large.w * large.h * 0.3) : 100000));
-      mime = "image/jpeg";
-      const caption = (m.message || "").trim().slice(0, 40).replace(/[/\\]/g, "-");
-      name = caption ? `${caption}_${m.id}.jpg` : `photo_${m.id}.jpg`;
-    }
-
-    name = String(name || `telegram_${m.id}`).replace(/[/\\]/g, "-").trim() || `telegram_${m.id}`;
-    if (!size || isNaN(size)) return;
-
     const isChan = m?.peerId?.className === "PeerChannel";
-    const postChannelId = user?.channel_id || (isChan ? `-100${cleanCid}` : `-${cleanCid}`);
+    const channelId = user?.channel_id || (isChan ? `-100${cleanCid}` : `-${cleanCid}`);
     const ownerId = user ? user.id : null;
-    try {
-      const { node } = await createFileNode({
-        parentId: "root",
-        name,
-        size,
-        mime,
-        ownerId,
-        parts: [{ msg_id: m.id, size, channel_id: postChannelId }],
-        telegramPostKey: `${cleanCid}:${m.id}`,
-      });
-      console.log(`[indexer] +${node?.name || name} (${size} B) from post ${m.id} -> root (owner: ${ownerId || "system"})`);
-      if (ownerId) {
-        emitSyncChange(ownerId, 0);
-      }
+    if (await indexPost(m, { cleanCid, channelId, ownerId })) {
+      if (ownerId) emitSyncChange(ownerId, 0);
       emitSyncChange("system", 0);
-    } catch (dupErr) {
-      if (dupErr?.code === 11000) return; // Duplicate event / already indexed
-      throw dupErr;
     }
   } catch (e) {
     console.error("[indexer]", e);
@@ -729,6 +743,7 @@ export async function sendDocument(filePath, fileName, caption, peer = null, { o
     assertReady();
     target = tg.channel;
   }
+  if (encryptionOn()) return sendSealed(target, filePath, caption, onProgress);
   const msg = await tg.client.sendFile(target, {
     file: filePath,
     caption,
@@ -738,6 +753,31 @@ export async function sendDocument(filePath, fileName, caption, peer = null, { o
     attributes: [new Api.DocumentAttributeFilename({ fileName })],
   });
   return msg.id;
+}
+
+/** Sends an encrypted copy. The message shows neither the name nor the kind of file. */
+async function sendSealed(target, filePath, caption, onProgress = null) {
+  const sealed = await sealFile(filePath);
+  try {
+    const part = /;p=\d+\/\d+/.exec(caption || "")?.[0] || ";p=1/1";
+    const msg = await tg.client.sendFile(target, {
+      file: sealed.file,
+      caption: `tm1;f=encrypted${part}`,
+      forceDocument: true,
+      workers: cfg.tgUploadWorkers,
+      ...(onProgress ? { progressCallback: onProgress } : {}),
+      attributes: [new Api.DocumentAttributeFilename({ fileName: "encrypted.bin" })],
+    });
+    try {
+      await rememberKey(target, msg.id, sealed);
+    } catch (e) {
+      await deleteMessages([msg.id], target); // without its salt nobody could ever open it
+      throw e;
+    }
+    return msg.id;
+  } finally {
+    await fsp.rm(sealed.file, { force: true }).catch(() => {});
+  }
 }
 
 /** Upload a playable MP4 video into the channel with streaming attributes. Returns the message id. */
@@ -756,6 +796,7 @@ export async function sendStreamableVideo(
     assertReady();
     target = tg.channel;
   }
+  if (encryptionOn()) return sendSealed(target, filePath, caption); // plays in TeleMoon, not inside Telegram
   const attrs = [
     new Api.DocumentAttributeVideo({
       duration: Math.max(0, Math.round(duration || 0)),
@@ -805,6 +846,7 @@ export async function deleteMessages(ids, peer = null) {
       await tg.client.deleteMessages(target, ids.slice(i, i + 100), {
         revoke: true,
       });
+      await forgetKeys(target, ids.slice(i, i + 100));
     } catch (e) {
       console.warn("[tg] deleteMessages:", e.message);
     }
@@ -824,13 +866,14 @@ export async function streamRange(msgId, from, to, write, peer = tg.channel) {
   const alignedBig = fromBig - (fromBig % 4096n);
   let skip = Number(fromBig - alignedBig);
   let remaining = toBig - fromBig + 1n;
+  const opener = await openerFor(peer || tg.channel, msgId, alignedBig);
 
   for await (const piece of tg.client.iterDownload({
     file: m.media,
     offset: bigInt(alignedBig.toString()),
     requestSize: 512 * 1024,
   })) {
-    let buf = Buffer.from(piece);
+    let buf = opener ? opener.update(piece) : Buffer.from(piece);
     if (skip > 0) {
       if (buf.length <= skip) { skip -= buf.length; continue; }
       buf = buf.subarray(skip);

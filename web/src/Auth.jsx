@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { api, token, savedUser } from "./api.js";
 import { useTheme } from "./theme.js";
+import ForgotPassword from "./ForgotPassword.jsx";
 import AuthCanvas from "./AuthCanvas.jsx";
 import { Crescent, SunIcon, MoonIcon } from "./icons.jsx";
 
 export default function Auth({ onAuth, onOpenDrop }) {
   const { theme, toggleTheme } = useTheme();
-  const [mode, setMode] = useState("login"); // "login" | "signup"
+  const [mode, setMode] = useState("login"); // "login" | "signup" | "forgot"
   const [pubStatus, setPubStatus] = useState(null);
 
   // Form states
@@ -78,9 +79,7 @@ export default function Auth({ onAuth, onOpenDrop }) {
       }
 
       if (res.token && res.user) {
-        token.set(res.token);
-        savedUser.set(res.user);
-        onAuth(res.user);
+        enter(res);
       } else {
         throw new Error("Invalid response received from server");
       }
@@ -90,6 +89,12 @@ export default function Auth({ onAuth, onOpenDrop }) {
       setBusy(false);
     }
   }
+
+  const enter = (res) => {
+    token.set(res.token);
+    savedUser.set(res.user);
+    onAuth(res.user);
+  };
 
   return (
     <div className="auth-wrap">
@@ -137,7 +142,7 @@ export default function Auth({ onAuth, onOpenDrop }) {
           </button>
         </div>
 
-        <form className="auth-card" onSubmit={submit}>
+        {mode === "forgot" ? <ForgotPassword handle={handle} onDone={enter} onBack={() => switchMode("login")} /> : <form className="auth-card" onSubmit={submit}>
           <div className="auth-logo">
             <Crescent />
             <h1>TeleMoon</h1>
@@ -210,6 +215,9 @@ export default function Auth({ onAuth, onOpenDrop }) {
           </button>
 
           <div className="auth-switch-prompt">
+            {mode === "login" && (
+              <p><button type="button" className="auth-link-btn" onClick={() => switchMode("forgot")}>Forgot password?</button></p>
+            )}
             {mode === "login" ? (
               <p>
                 Don't have an account?{" "}
@@ -272,7 +280,7 @@ export default function Auth({ onAuth, onOpenDrop }) {
               </div>
             </div>
           )}
-        </form>
+        </form>}
       </div>
     </div>
   );

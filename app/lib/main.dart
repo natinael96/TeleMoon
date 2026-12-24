@@ -12,9 +12,14 @@ import 'sync/sync_engine.dart';
 import 'sync/sync_setup.dart';
 import 'upload_queue.dart';
 import 'widgets/drive_actions.dart';
+import 'widgets/forgot_password.dart';
+import 'widgets/node_menu.dart';
+import 'widgets/shared_and_trash.dart';
+import 'widgets/tray_popup.dart';
 import 'widgets/track_folder.dart';
 import 'widgets/connect_telegram.dart';
 import 'widgets/update_banner.dart';
+import 'tray.dart';
 import 'updater.dart';
 import 'widgets/sync_dialog.dart';
 import 'widgets/error_banner.dart';
@@ -52,6 +57,10 @@ class ThemeController extends ChangeNotifier {
   }
 }
 
+/// Windows starts the small window at the clock here (windows/runner/tray.cpp).
+@pragma('vm:entry-point')
+void trayPopupMain() => runTrayPopup();
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -62,6 +71,16 @@ void main() async {
   await ThemeController.instance.init();
   runApp(const TeleMoonApp());
   Updater.instance.start();
+  Tray.instance.start(
+    theme: ThemeController.instance,
+    isDark: () => ThemeController.instance.isDark,
+    openSettings: () {
+      final context = _navigator.currentContext;
+      if (context != null && ApiService().isAuthenticated && !SyncDialog.isOpen) {
+        showDialog<void>(context: context, builder: (_) => const SyncDialog());
+      }
+    },
+  );
 }
 
 final _navigator = GlobalKey<NavigatorState>();
@@ -296,8 +315,20 @@ class _AuthScreenState extends State<AuthScreen> {
       final res = _signingUp
           ? await ApiService().signUp(_handleController.text, _passController.text, inviteCode: _inviteController.text)
           : await ApiService().login(_handleController.text, _passController.text);
-      if (!mounted) return;
+      if (mounted) _enter(res);
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
 
+  Future<void> _forgot() async {
+    final res = await showDialog<Map<String, dynamic>>(context: context, builder: (_) => ForgotPasswordDialog(handle: _handleController.text));
+    if (res != null && mounted) _enter(res);
+  }
+
+  void _enter(Map<String, dynamic> res) {
       final user = res['user'];
       final channelId = user != null ? user['channel_id']?.toString() : null;
       if (channelId != null && channelId.trim().isNotEmpty) {
@@ -313,11 +344,6 @@ class _AuthScreenState extends State<AuthScreen> {
           MaterialPageRoute(builder: (_) => const LinkStorageScreen()),
         );
       }
-    } catch (e) {
-      if (mounted) setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
   }
 
   @override
@@ -454,6 +480,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                   child: Text(_signingUp ? 'I have an account' : 'Sign up'),
                 ),
+                if (!_signingUp) TextButton(onPressed: _loading ? null : _forgot, child: const Text('Forgot password?')),
                 const SizedBox(height: 18),
                 InkWell(
                   onTap: () async {
@@ -1131,6 +1158,7 @@ class DriveScreen extends StatefulWidget {
 class _DriveScreenState extends State<DriveScreen> {
   // Navigation stack: each entry has 'id' and 'name'
   final List<Map<String, String>> _folderStack = [];
+  Offset _pressedAt = Offset.zero;
   List<dynamic> _children = [];
   bool _loading = true;
   String? _error;
@@ -1264,6 +1292,44 @@ class _DriveScreenState extends State<DriveScreen> {
     if (mounted) await _fetchDrive();
   }
 
+  Future<void> _nodeMenu(Offset at, Map<String, dynamic> node, String relPath) => showNodeMenu(
+        context,
+        at,
+        node,
+        tracked: _isFolderTracked(relPath),
+        localPath: SyncEngine.instance.localPathOf(relPath),
+        onOpen: () => _openNode(node),
+        onToggleTracking: () => _toggleFolderTracking(relPath),
+        onChanged: () {
+          if (mounted) _fetchDrive(quiet: true);
+        },
+      );
+
+  void _openNode(Map<String, dynamic> node) => node['type'] == 'folder'
+      ? _openFolder(node['id'] as String, node['name'] as String? ?? 'Unknown')
+      : showFileSheet(context, node);
+
+  /// Right click beside the files.
+  Future<void> _emptySpaceMenu(Offset at) async {
+    final choice = await showLines(context, at, [
+      (id: 'folder', icon: Icons.create_new_folder_outlined, label: 'New folder'),
+      (id: 'upload', icon: Icons.upload, label: 'Upload files here'),
+      if (canTrackDeviceFolders) (id: 'track', icon: Icons.bookmark_add_outlined, label: 'Track a folder of this device'),
+      (id: 'refresh', icon: Icons.refresh, label: 'Refresh'),
+    ]);
+    if (!mounted) return;
+    switch (choice) {
+      case 'folder':
+        await _newFolder();
+      case 'upload':
+        await _pickAndUpload();
+      case 'track':
+        await _trackFolder();
+      case 'refresh':
+        await _fetchDrive();
+    }
+  }
+
   void _openSyncDialog() {
     showDialog(
       context: context,
@@ -1383,7 +1449,10 @@ class _DriveScreenState extends State<DriveScreen> {
               ),
             ),
             onSelected: (value) async {
-              if (value == 'upload_keys') {
+              if (value == 'shared' || value == 'trash') {
+                await Navigator.push(context, MaterialPageRoute(builder: (_) => value == 'shared' ? const SharedScreen() : const TrashScreen()));
+                if (mounted) await _fetchDrive(quiet: true);
+              } else if (value == 'upload_keys') {
                 _openUploadKeysDialog();
               } else if (value == 'send_with_key') {
                 showDropUploadScreen(context, onUploaded: _fetchDrive);
@@ -1415,6 +1484,26 @@ class _DriveScreenState extends State<DriveScreen> {
                 ),
               ),
               const PopupMenuDivider(height: 1),
+              PopupMenuItem<String>(
+                value: 'shared',
+                child: Row(
+                  children: [
+                    Icon(Icons.people_outline, size: 18, color: moonColor),
+                    const SizedBox(width: 10),
+                    const Text('Shared with me'),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'trash',
+                child: Row(
+                  children: [
+                    Icon(Icons.delete_outline, size: 18, color: moonColor),
+                    const SizedBox(width: 10),
+                    const Text('Trash'),
+                  ],
+                ),
+              ),
               PopupMenuItem<String>(
                 value: 'upload_keys',
                 child: Row(
@@ -1613,7 +1702,10 @@ class _DriveScreenState extends State<DriveScreen> {
             )
           else if (_children.isEmpty)
             Expanded(
-              child: Center(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onSecondaryTapUp: (d) => _emptySpaceMenu(d.globalPosition),
+                child: Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -1630,11 +1722,15 @@ class _DriveScreenState extends State<DriveScreen> {
                     ),
                   ],
                 ),
+                ),
               ),
             )
           else
             Expanded(
-              child: GridView.builder(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onSecondaryTapUp: (d) => _emptySpaceMenu(d.globalPosition),
+                child: GridView.builder(
                 padding: const EdgeInsets.fromLTRB(22, 22, 22, 88), // the last row stays clear of Upload
                 gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                   maxCrossAxisExtent: 220,
@@ -1662,6 +1758,7 @@ class _DriveScreenState extends State<DriveScreen> {
                     isTracked: isTracked,
                   );
                 },
+                ),
               ),
             ),
         ],
@@ -1733,7 +1830,11 @@ class _DriveScreenState extends State<DriveScreen> {
                       const SizedBox(width: 6),
                       Text(
                         isSyncing
-                            ? 'Syncing (${syncState.completedOps}/${syncState.totalOps})'
+                            ? syncState.transfer != null && syncState.transfer!.total > 0
+                                ? 'Syncing ${(100 * syncState.transfer!.done / syncState.transfer!.total).floor()}%'
+                                : 'Syncing (${syncState.completedOps}/${syncState.totalOps})'
+                            : syncState.status == SyncStatus.paused
+                            ? 'Sync paused'
                             : isError
                                 ? 'Sync Error'
                                 : trackedCount > 0
@@ -1773,13 +1874,10 @@ class _DriveScreenState extends State<DriveScreen> {
         : (isDark ? const Color(0xFF262D4A) : const Color(0xFFE5DFD3));
 
     return InkWell(
-      onTap: () {
-        if (isFolder) {
-          _openFolder(node['id'] as String, name);
-        } else {
-          showFileSheet(context, node);
-        }
-      },
+      onTap: () => _openNode(node),
+      onSecondaryTapUp: (d) => _nodeMenu(d.globalPosition, node, itemRelPath),
+      onTapDown: (d) => _pressedAt = d.globalPosition,
+      onLongPress: () => _nodeMenu(_pressedAt, node, itemRelPath),
       borderRadius: BorderRadius.circular(14),
       child: Container(
         padding: const EdgeInsets.all(14),
@@ -1807,6 +1905,7 @@ class _DriveScreenState extends State<DriveScreen> {
                   color: isFolder ? moonColor : mutedColor,
                   size: 28,
                 ),
+                const Spacer(),
                 // Tracking toggle icon button on card
                 IconButton(
                   padding: EdgeInsets.zero,
@@ -1818,6 +1917,16 @@ class _DriveScreenState extends State<DriveScreen> {
                   ),
                   tooltip: isTracked ? 'Tracked for Sync (tap to untrack)' : 'Track for Sync',
                   onPressed: () => _toggleFolderTracking(itemRelPath),
+                ),
+                const SizedBox(width: 10),
+                Builder(
+                  builder: (button) => IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    icon: Icon(Icons.more_vert, size: 18, color: mutedColor),
+                    tooltip: 'More',
+                    onPressed: () => _nodeMenu((button.findRenderObject() as RenderBox).localToGlobal(Offset.zero), node, itemRelPath),
+                  ),
                 ),
               ],
             ),

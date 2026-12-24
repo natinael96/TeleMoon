@@ -22,6 +22,8 @@ import {
 } from "./db.js";
 import { isVideoFile } from "./api-db.js";
 import { getDiskStats } from "./ffmpeg.js";
+import { record } from "./activity.js";
+import { encryptionOn } from "./crypt.js";
 import { emitSyncChange } from "./sync.js";
 import { deleteMessages, normalizeChannelRef, sendDocument, tg } from "./telegram.js";
 import { maybeCreateVideoJob, resetVideoJob } from "./video-jobs.js";
@@ -82,7 +84,7 @@ export async function createUpload(fields) {
   const chunkSize = Math.floor(cfg.chunkBytes / partSize) * partSize;
 
   const disk = await getDiskStats(cfg.tmpDir).catch(() => null);
-  const needed = Math.min(fields.size, chunkSize);
+  const needed = Math.min(fields.size, chunkSize) * (encryptionOn() ? 2 : 1); // plus the encrypted copy being sent
   if (disk?.totalBytes > 0 && fields.size > 0 && disk.freeBytes < needed + DISK_MARGIN) {
     throw httpError(507, "The server is low on temporary disk space for this upload", "DISK_FULL");
   }
@@ -395,6 +397,7 @@ async function doFinalize(id) {
 
   if (up.drop_link_id) await incrementDropLinkUploadCount(up.drop_link_id);
   emitSyncChange(up.user_id, cursor);
+  await record(up.user_id, up.drop_link_id ? { label: "upload link" } : up.actor_id || up.user_id, up.replace_node_id ? "new_version" : "upload", { node });
   await queueSegments(up, node).catch((e) => console.error("[video job]", e.message));
   return node;
 }

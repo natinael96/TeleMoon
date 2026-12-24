@@ -8,6 +8,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'sync/sync_api.dart' show hashFile;
+import 'tray.dart';
 
 /// Where new versions are published (see .github/workflows/release-app.yml).
 const releasesPage = 'https://github.com/eyuelkebede20/TeleMoon/releases';
@@ -147,6 +148,7 @@ class Updater {
       return;
     }
     await startWindowsUpdate(file, work, File(Platform.resolvedExecutable));
+    await Tray.instance.remove();
     exit(0);
   }
 

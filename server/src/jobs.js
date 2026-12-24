@@ -1,7 +1,7 @@
 import bigInt from "big-integer";
 import {
   now, ApiKeyBlob, Blob, Chunk, Node, FileVersion, Share, VideoJob,
-  getDerivedFileIds, getUserChannelId,
+  getDerivedFileIds, getUserChannelId, Grant,
 } from "./db.js";
 import { deleteMessages, normalizeChannelRef, resolvePeer, tg } from "./telegram.js";
 import { startKeepAlive } from "./keepalive.js";
@@ -28,6 +28,11 @@ async function deleteBlobAndTelegramChunks(blob, { dryRun = false, requireTgWhen
     const key = `${cid}:${r.msg_id}`;
     if (uniqueMsgKeys.has(key)) continue;
     uniqueMsgKeys.add(key);
+    // Another blob pointing at the same message (a channel post that was once indexed twice) still needs it.
+    if (await Chunk.exists({ msg_id: r.msg_id, channel_id: r.channel_id, blob_id: { $nin: [blob.id, null] } })) {
+      uniqueMsgKeys.delete(key);
+      continue;
+    }
     if (!byChannel.has(cid)) byChannel.set(cid, []);
     byChannel.get(cid).push(r.msg_id);
   }
@@ -86,6 +91,7 @@ export async function purgeFileNodesPermanent(nodeIds) {
   ];
 
   await Share.deleteMany({ file_id: { $in: allNodeIds } });
+  await Grant.deleteMany({ node_id: { $in: allNodeIds } });
   await VideoJob.deleteMany({ file_id: { $in: allNodeIds } });
   await FileVersion.deleteMany({ node_id: { $in: allNodeIds } });
   await Node.deleteMany({ id: { $in: allNodeIds } });
@@ -174,6 +180,7 @@ export async function runBlobGC({ dryRun = false, graceDays = 30 } = {}) {
 
   if (!dryRun && allExpiredNodeIds.length > 0) {
     await Share.deleteMany({ file_id: { $in: allExpiredNodeIds } });
+    await Grant.deleteMany({ node_id: { $in: allExpiredNodeIds } });
     await VideoJob.deleteMany({ file_id: { $in: allExpiredNodeIds } });
     await FileVersion.deleteMany({ node_id: { $in: allExpiredNodeIds } });
     await Node.deleteMany({ id: { $in: allExpiredNodeIds } });

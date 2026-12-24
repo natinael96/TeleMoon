@@ -14,6 +14,9 @@ Browser (React/Vite, web/) ── JSON /api ──► Express (server/src)
 - `server/src/uploads.js` web/drop/Flutter upload pipeline (small parts → chunk files → Telegram in the background). `v1.js` API-key uploads. `video-jobs.js` queues playable-segment jobs, `worker.js` (own process) runs them with `ffmpeg.js`.
 - `web/src/api.js` fetch wrapper. `upload.js` resumable uploader (part retry, pause, resume, cancel). `VideoSegments.jsx` playable parts in the preview. `Drive.jsx` browser UI (card grid). `Connect.jsx` storage linking (paste link / pick dialog). `Auth.jsx` @handle entry. `icons.jsx` incl. MoonProgress (signature: uploads render as a waxing moon).
 - `app/lib/` Flutter app (desktop + mobile). `api_service.dart` session + API. `chunked_upload.dart` resumable part uploader, used by all three upload paths. `upload_queue.dart` drive uploads. `sync/`: `sync_engine.dart` (one `_SyncRun` per sync), `planner.dart` (pure decisions), `scanner.dart`, `sync_db.dart`, `sync_setup.dart` (folder choice, Android storage permission). `widgets/drive_actions.dart` uploads box, file sheet, playable parts. `updater.dart` + `widgets/update_banner.dart` updates from GitHub releases. `widgets/connect_telegram.dart` bot linking. `widgets/track_folder.dart` the "Track a folder" button (device folder picker).
+- `app/lib/tray.dart` + `app/windows/runner/tray.cpp` the icon at the Windows clock, its menu and small window (`widgets/tray_popup.dart`, own engine, entry `trayPopupMain`, no plugins). `widgets/node_menu.dart` right-click menu; web: `ContextMenu.jsx` + `actionsFor` in `Drive.jsx`.
+- `server/src/access.js` who may do what (owner / editor / viewer), people and "Shared with me". `crypt.js` encryption of Telegram messages. `password-reset.js` reset through the bot. `channel-import.js` finds files that were in the channel before TeleMoon. `activity.js` who did what.
+- `web/src/ShareModal.jsx` people + links. `AccountModal.jsx` security, activity, old files. `ForgotPassword.jsx`. App: `widgets/shared_and_trash.dart`, `widgets/forgot_password.dart`.
 - `server/test/app-server.js` the real API with an in-memory Telegram; `npm run test:app` runs all app tests against it.
 - `docs/UPLOADS.md` how uploads work, web and API, with a runnable example. `docs/API_V1.md` API reference.
 - `design-principle.md` (repo root) is the design source of truth — check every UI change against it.
@@ -34,6 +37,11 @@ Browser (React/Vite, web/) ── JSON /api ──► Express (server/src)
 11. **Only Telegram decides whose channel it is.** `/tg/connect` (paste any id) stays admin-only. Everyone else connects through the bot (`telegram-link.js`): one-time code, then the server checks with Telegram that both the person and the bot may post and delete there.
 12. **App updates come only from `app-v*` releases of this repo**, checked against GitHub's sha256, and every Android version must be signed with the same key.
 
+13. **Every route on a node checks access first**: `requireAccess` / `requireChange` / `requireMoveTarget` (`access.js`), or `requireOwnedNode` for owner-only things. Then pass the returned `ownerId` to the db functions, never `req.user.id`. What guests add belongs to the folder's owner. Guests never see names above the shared folder and never get dedup by a declared hash.
+14. **Only `sendDocument` / `sendStreamableVideo` write files to Telegram and only `streamRange` reads them.** Encryption lives there. Which message is encrypted comes from `message_keys`, never from the message itself, or anyone who can post in a channel could have files decrypted.
+15. **Password reset trusts `User.tg_uid` only** (confirmed by Telegram), never `telegram_id` (typed in). `/auth/forgot` answers the same for unknown handles.
+16. **One Telegram message, one blob.** Index channel posts through `indexPost`; a second blob for the same message would make the cleanup job delete it.
+
 ## API surface (all under /api, Bearer JWT; `?t=` accepted for content URLs)
 
 ```
@@ -46,8 +54,16 @@ POST /tg/connect {link}                        t.me/+HASH | @name | -100… → 
 GET  /nodes/:id/children                       {folder,breadcrumb,children}; id 'root'
 POST /folders {parentId,name}
 PATCH /nodes/:id {name?|parentId?}             rename/move; cycle-checked
-DELETE /nodes/:id                              recursive + deletes TG messages (revoke)
-GET  /search?q=
+DELETE /nodes/:id                              to the trash for 30 days
+GET  /search?q=                                own drive only
+GET  /shared · DELETE /shared/:id              shared with me; leave
+GET  /nodes/:id/sharing                        {people,links}; PUT /nodes/:id/people {handle,role} · DELETE …/people/:handle
+POST /nodes/:id/share {password?,expiresInSec?,code?} (short address /s/<code>; guessable codes need a password)   link to a file, or a folder as zip · DELETE /shares/:id
+GET  /trash · POST /nodes/:id/restore · DELETE /trash/:id (for good, also in Telegram)
+GET  /activity?before=                         log of the own drive, 180 days
+GET|POST|DELETE /tg/import                     state / start / stop looking for old files in the channel
+POST /auth/forgot {handle} → {url,secret} · POST /auth/reset {secret,code,password}
+POST /tg/link {purpose:"reset",password}       confirm the Telegram account that may reset the password
 POST /uploads {name,size,mime,parentId} → {id,chunkSize,totalParts}   (chunkSize = part size)
 PUT  /uploads/:id/parts/:idx   raw body → chunk file on disk; full chunks go to Telegram in the background
 GET  /uploads/:id              status, missing parts, throttle; restarts unfinished work after a server restart
@@ -59,7 +75,7 @@ GET|POST /files/:id/segments                   playable MP4 parts of a large vid
 
 ## Env
 
-`TG_API_ID` `TG_API_HASH` `TG_BOT_TOKEN` (bot mode) | `TG_SESSION` (user mode via `npm run login`, premium → 4 GB; required for invite-link joins + dialog list) · `TG_CHANNEL_ID` (optional seed; the UI-linked channel in `settings` wins) · `PORT` `DATA_DIR` `JWT_SECRET` `CHUNK_MB` (default 1536, or 3900 on Premium) `PART_MAX_BYTES` `UPLOAD_PART_BYTES` (16 MB).
+`TG_API_ID` `TG_API_HASH` `TG_BOT_TOKEN` (bot mode) | `TG_SESSION` (user mode via `npm run login`, premium → 4 GB; required for invite-link joins + dialog list) · `TG_CHANNEL_ID` (optional seed; the UI-linked channel in `settings` wins) · `PORT` `DATA_DIR` `JWT_SECRET` `CHUNK_MB` (default 1536, or 3900 on Premium) `PART_MAX_BYTES` `UPLOAD_PART_BYTES` (16 MB) · `ENCRYPTION_KEY` (optional; `new,old` to change it; losing it loses the files).
 
 ## Ops runbook
 
@@ -68,7 +84,7 @@ GET|POST /files/:id/segments                   playable MP4 parts of a large vid
 - **Session churn**: bot re-auths each boot; to pin, copy the logged `TG_SESSION=` into env.
 - **FLOOD_WAIT**: GramJS auto-sleeps on short waits. Symptom of hammering: transfers stall. Files go one at a time; lower `TG_UPLOAD_WORKERS` (8 pieces of a file in parallel) if it keeps happening.
 - **Message deleted in Telegram by hand** → download 502 for that chunk. No repair tool yet (roadmap).
-- Chunk files land in `TMP_DIR/uploads/<id>`, removed after send; idle uploads are purged after 24 h. Expect 2–3 × `CHUNK_MB` per running upload, plus 2.5 × the source while a video is split.
+- Chunk files land in `TMP_DIR/uploads/<id>`, removed after send; idle uploads are purged after 24 h. Expect 2–3 × `CHUNK_MB` per running upload (one more with encryption, for the copy being sent), plus 2.5 × the source while a video is split.
 
 ## Design tokens (web)
 
@@ -97,11 +113,19 @@ Ink `#0E1220` / panel `#171C30` / line `#262D4A` / text `#E9ECFA` / muted `#9099
 - 2026-12-23 `release-app.yml` publishes version 1.1.<run> for every push to main that touches `app/`. The app looks at the newest release at start, every 3 h and on resume. Windows swaps its own files and restarts; Android opens the system installer. Android needs the signing secrets (see app/README.md).
 - 2026-12-23 Faster uploads: 8 pieces in parallel to Telegram (GramJS sends one per round trip by default), 1–4 parts in parallel from clients depending on how quick parts are, request timeout 30 min. The app skips the whole-file hash above 1 GB. Status has `savedBytes` (includes the message being sent).
 - 2026-12-24 At start, `pinLegacyChunks` writes the default channel onto old chunks of people without their own channel, so connecting one later cannot orphan them. Items with `owner_id: null` (very old, shared by everyone) are no longer listed; `check-duplicate-blobs.js` counts them.
+- 2026-12-24 Sharing with people: viewer or editor on a folder, viewer on a file (`grants`). The old "zip link" carried the owner's own token; folder links are now real share links.
+- 2026-12-24 Encryption happens on the server (AES-256-CTR, a key per message from `ENCRYPTION_KEY`), so previews, seeking, segments, sharing and password reset keep working. It protects against whoever can see the channel, not against whoever runs the server. File names are hidden in Telegram too. Files stored before the key was set stay as they are, also when the same content is uploaded again (dedup).
+- 2026-12-24 Password reset through the bot, no email, no two-step login (owner's choice). People who connected before this confirm their Telegram once under their avatar → Security.
+- 2026-12-24 Old channel files are found by asking for messages by number, 100 at a time with a pause, because bots may not read history. No Telegram export needed.
+- 2026-12-24 No switching to another bot when one is blocked: Telegram's bot terms (5.2) forbid cloud-storage bots and getting around limits or bans. Clients should know this risk; another storage backend is the real answer.
+- 2026-12-24 Sync: small files go first, and a long upload steps aside every 2 minutes (`uploadTurn`) so new files are not stuck behind it. Pausing, tracking another folder or closing the app keeps the parts already sent (`UploadPaused`, `keepWhenCancelled`); only pressing X on an upload throws them away.
+- 2026-12-24 On Windows, closing the window leaves TeleMoon running at the clock when signed in; Quit is in that icon's menu. A second start brings the first window back (mutex), because two would sync the same folder. "Start with Windows" is off by default.
+- 2026-12-24 Removed "Track for sync" from the website: it only saved a note in the browser. A website cannot sync folders; the app does.
 
 ## Roadmap
 
-1. **Client-side encryption** (AES-GCM per file, key from passphrase; chunk-aligned so Range still works) — do this before storing anything sensitive.
-2. Share links (signed, expiring) for non-account friends.
+1. A second storage backend (S3/R2) and nightly database backups.
+2. App: links, activity and rename/move/delete (web only today); search in shared folders.
 3. Thumbnails (Telegram already stores doc thumbs — fetch small size).
 4. Repair/scan tool: verify all chunk msgs exist; re-index full channel history (`client.iterMessages`).
 5. Per-user root folders + quotas; trash with delayed purge.

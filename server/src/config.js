@@ -26,6 +26,15 @@ function readJwtSecret() {
   return s;
 }
 
+/** One or more keys, comma separated: the first encrypts, the others only open what they once encrypted. */
+function readEncryptionKeys() {
+  const keys = String(process.env.ENCRYPTION_KEY || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (keys.some((k) => k.length < 32 || new Set(k).size < 10)) {
+    throw new Error("ENCRYPTION_KEY must be a long random string (at least 32 characters). Make one with: openssl rand -hex 32");
+  }
+  return keys;
+}
+
 const num = (v, d) => {
   if (v === undefined || v === "") return d;
   const parsed = Number(v);
@@ -72,6 +81,7 @@ export const cfg = {
   dataDir,
   tmpDir,
   jwtSecret: readJwtSecret(),
+  encryptionKeys: readEncryptionKeys(), // empty = files are stored in Telegram as they are
   mongoUri: process.env.MONGODB_URI || "",
   publicUrl: (process.env.PUBLIC_URL || "").trim().replace(/\/+$/, ""),
 

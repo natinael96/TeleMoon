@@ -47,9 +47,11 @@ Files go up in small parts, one file at a time. If the connection drops or the a
 
 ## Sync
 
-- **Sync Now** compares the local folder with the drive once. **Keep in sync** repeats that every 30 seconds while the app is open, and is off until you turn it on.
+- **Sync Now** compares the local folder with the drive once. **Keep in sync** repeats that every 30 seconds while the app is running, and is off until you turn it on.
+- On Windows, closing the window leaves TeleMoon running at the clock. Click the moon there for progress, Sync now and Pause; right-click it to quit or to start it with Windows.
+- Small files go first. A long upload lets new files through every 2 minutes, and continues where it was after a pause or a restart.
 - Changes, renames, moves and deletes go both ways. If a file changed on both sides, the drive's version keeps the name and yours is kept as a "conflicted copy".
-- **Track a folder** opens the device's folder picker (Windows, Linux, Android). The folder stays where it is and is kept the same as a folder on your drive while the app is open, even with "Keep in sync" off. Untracking it, or deleting its drive folder, leaves your files alone. If it cannot be read (unplugged disk, permission removed) nothing is deleted on the drive.
+- **Track a folder** opens the device's folder picker (Windows, Linux, Android). The folder stays where it is and is kept the same as a folder on your drive while the app is running, even with "Keep in sync" off. Untracking it, or deleting its drive folder, leaves your files alone. If it cannot be read (unplugged disk, permission removed) nothing is deleted on the drive.
 - On Android, tracking a folder needs "Allow access to manage all files". Only the phone's own storage works, not SD cards. Google Play reviews apps that ask for this permission.
 - Untracked items stay on the drive and are not copied to this device. The closest rule wins, so you can track one file inside an untracked folder.
 - Hidden files, `*.tmp`, `node_modules` and similar are never synced.

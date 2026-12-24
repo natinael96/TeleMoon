@@ -25,6 +25,30 @@ class UploadCancelled implements Exception {
   String toString() => 'Cancelled';
 }
 
+/// Stopped for now. What the server has stays there, and the next attempt continues from it.
+class UploadPaused implements Exception {
+  const UploadPaused();
+  @override
+  String toString() => 'Paused';
+}
+
+/// Bytes per second over the last 20 seconds.
+class SpeedMeter {
+  final _samples = <(DateTime, int)>[];
+  void reset() => _samples.clear();
+
+  double add(int bytes) {
+    final t = DateTime.now();
+    _samples.add((t, bytes));
+    while (_samples.length > 2 && t.difference(_samples.first.$1) > const Duration(seconds: 20)) {
+      _samples.removeAt(0);
+    }
+    final (since, before) = _samples.first;
+    final ms = t.difference(since).inMilliseconds;
+    return ms < 1000 || bytes < before ? 0 : (bytes - before) * 1000 / ms;
+  }
+}
+
 /// Creates an upload for [file] and sends it. If an earlier attempt with the same [resumeKey] was
 /// interrupted, even by closing the app, only the parts the server does not have are sent.
 Future<Map<String, dynamic>> resumableUpload({
@@ -37,6 +61,8 @@ Future<Map<String, dynamic>> resumableUpload({
   void Function(int sent, int total)? onProgress,
   void Function(int saved)? onSaved,
   bool Function()? isCancelled,
+  bool Function()? shouldPause,
+  bool keepWhenCancelled = false,
   http.Client? client,
 }) async {
   final storeKey = 'upload:${sha256.convert(utf8.encode(resumeKey))}';
@@ -64,6 +90,7 @@ Future<Map<String, dynamic>> resumableUpload({
           onProgress: onProgress,
           onSaved: onSaved,
           isCancelled: isCancelled,
+          shouldPause: shouldPause,
         );
 
     ChunkedUploader? job;
@@ -106,6 +133,7 @@ Future<Map<String, dynamic>> resumableUpload({
       await remember(null);
       return node;
     } on UploadCancelled {
+      if (keepWhenCancelled) rethrow;
       await remember(null);
       try {
         await c.delete(Uri.parse(job.uploadUrl), headers: headers()).timeout(const Duration(seconds: 15));
@@ -146,6 +174,9 @@ class ChunkedUploader {
   /// Parts still to send; null means all of them.
   final List<int>? missing;
   final bool Function()? isCancelled;
+
+  /// Asked between parts. True ends this attempt with [UploadPaused] once the parts on their way have arrived.
+  final bool Function()? shouldPause;
   bool alreadyFinalizing = false;
 
   static const _maxTries = 5;
@@ -174,6 +205,7 @@ class ChunkedUploader {
     this.pollInterval = const Duration(seconds: 2),
     this.missing,
     this.isCancelled,
+    this.shouldPause,
   });
 
   void _checkCancelled() {
@@ -214,6 +246,7 @@ class ChunkedUploader {
       final s = await _status();
       if (s['status'] == 'completed') return _node(s);
       _tellSaved(s);
+      if (shouldPause?.call() ?? false) throw const UploadPaused(); // the server goes on without us
       await Future<void>.delayed(wait);
     }
   }
@@ -228,6 +261,9 @@ class ChunkedUploader {
     final running = <Future<void>>{};
     var next = 0;
     var throttled = false;
+    var arrived = 0;
+    // At least one part per attempt, or taking turns would never get anywhere.
+    bool pausing() => arrived > 0 && next < parts.length && (shouldPause?.call() ?? false);
     Object? error;
     StackTrace? trace;
     void report() {
@@ -252,6 +288,7 @@ class ChunkedUploader {
       });
       partial.remove(i);
       sent += bytes.length;
+      arrived++;
       if (clock.elapsed < _fast) {
         _parallel = math.min(_parallel + 1, maxParallel);
       } else if (clock.elapsed > _slow) {
@@ -263,7 +300,7 @@ class ChunkedUploader {
 
     report();
     while (error == null && (next < parts.length || running.isNotEmpty)) {
-      while (next < parts.length && running.length < _parallel && !throttled) {
+      while (next < parts.length && running.length < _parallel && !throttled && !pausing()) {
         late final Future<void> job;
         job = send(parts[next++]).then<void>((_) {}, onError: (Object e, StackTrace t) {
           error ??= e;
@@ -272,6 +309,7 @@ class ChunkedUploader {
         running.add(job);
       }
       if (running.isNotEmpty) await Future.any(running.toList());
+      if (running.isEmpty && error == null && pausing()) throw const UploadPaused();
       if (throttled && running.isEmpty && error == null) {
         for (var wait = true; wait;) {
           _checkCancelled();
@@ -279,6 +317,7 @@ class ChunkedUploader {
           wait = s['throttle'] == true;
           if (wait) {
             _tellSaved(s);
+            if (pausing()) throw const UploadPaused();
             await Future<void>.delayed(pollInterval);
           }
         }

@@ -76,7 +76,9 @@ gold-bordered. Guidance (bot mode, offline) replaces the grid as a quiet box,
 never a wall of text.
 
 **Drive** — sticky topbar (brand, search pill, New folder, gold Upload,
-avatar). Breadcrumbs under it. Content is a responsive grid of file/folder
+avatar, which opens the account window). Under it the places (Home, Shared with
+me, Trash) as quiet tabs, then breadcrumbs. Right click (long press on a phone) on a card opens a menu with everything its
+buttons do, in words; on empty space it offers New folder and Upload. Actions someone may not use are not shown on cards. Content is a responsive grid of file/folder
 boxes: icon, name (one line, ellipsis), mono meta line, actions appear on
 hover/focus. Statusbar pinned bottom: connection dot, channel name, storage
 link. Uploads panel bottom-right with MoonProgress rows.

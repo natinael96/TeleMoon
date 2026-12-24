@@ -17,7 +17,7 @@ const { default: bigInt } = await import("big-integer");
 const { cfg } = await import("../src/config.js");
 const { connectDB, User } = await import("../src/db.js");
 const { resetRateLimitsForTests } = await import("../src/auth.js");
-const { api } = await import("../src/routes.js");
+const { api, shortLinks } = await import("../src/routes.js");
 const { tg } = await import("../src/telegram.js");
 const { onLinkUpdate } = await import("../src/telegram-link.js");
 const { Api } = telegram;
@@ -39,6 +39,7 @@ const channel = new Api.Channel({
   megagroup: false, photo: new Api.ChatPhotoEmpty(),
 });
 const messages = new Map();
+const said = []; // what the bot wrote to people
 let nextId = 1;
 Object.assign(tg, {
   ready: true, mode: "bot", botUsername: "moon_test_bot", botId: "42", channel,
@@ -52,7 +53,7 @@ Object.assign(tg, {
     },
     getMessages: async (_p, { ids }) => ids.map((id) => (messages.has(id) ? { id, media: { id } } : null)),
     iterDownload: async function* ({ file, offset }) { yield messages.get(file.id).subarray(Number(offset)); },
-    sendMessage: async () => ({}),
+    sendMessage: async (_t, o) => { said.push(o.message); return { id: nextId++ }; },
     invoke: async () => ({ participant: new Api.ChannelParticipantCreator({ userId: bigInt(1), adminRights: new Api.ChatAdminRights({}) }) }),
     deleteMessages: async (_p, ids) => { ids.forEach((id) => messages.delete(id)); },
   },
@@ -78,7 +79,15 @@ app.post("/api/test/telegram-pick", async (req, res) => {
   });
   res.json({ ok: true });
 });
+// Test-only: someone opens a bot link (`start` is what comes after ?start=). Returns what the bot answered.
+app.post("/api/test/telegram-start", async (req, res) => {
+  said.length = 0;
+  const peerId = new Api.PeerUser({ userId: bigInt(req.body.uid || 4242) });
+  await onLinkUpdate({ className: "UpdateNewMessage", message: { className: "Message", peerId, message: `/start ${req.body.start}` } });
+  res.json({ said });
+});
 app.use("/api", api);
+app.use("/s", shortLinks);
 const server = http.createServer(app);
 await new Promise((r) => server.listen(Number(process.env.PORT) || 0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${server.address().port}/api`;

@@ -25,7 +25,8 @@ const userSchema = new mongoose.Schema({
   handle: { type: String, required: true, unique: true },
   pass_hash: { type: String, required: true },
   channel_id: { type: String, default: null },
-  telegram_id: { type: String, default: null },
+  telegram_id: { type: String, default: null }, // typed in by the person, so proves nothing
+  tg_uid: { type: String, default: null }, // confirmed by Telegram itself; may reset the password
   is_admin: { type: Boolean, default: false },
   token_version: { type: Number, default: 1 },
   created_at: { type: Number, required: true },
@@ -73,6 +74,7 @@ const chunkSchema = new mongoose.Schema({
 });
 chunkSchema.index({ file_id: 1, idx: 1 }, { unique: true });
 chunkSchema.index({ blob_id: 1 });
+chunkSchema.index({ msg_id: 1 });
 
 const uploadSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
@@ -92,7 +94,8 @@ const uploadSchema = new mongoose.Schema({
   drop_link_id: { type: String, default: null },
   drop_code: { type: String, default: null },
   updated_at: { type: Number, default: null },
-  user_id: { type: String, default: null },
+  user_id: { type: String, default: null }, // whose drive it goes into
+  actor_id: { type: String, default: null }, // who is uploading, when that is a guest in a shared folder
   hash: { type: String, default: null },
   base_version: { type: Number, default: null },
   replace_node_id: { type: String, default: null },
@@ -192,7 +195,10 @@ const shareSchema = new mongoose.Schema({
   expires_at: { type: Number, default: null },
   revoked_at: { type: Number, default: null },
   created_by_key_id: { type: String, default: null },
+  pass_hash: { type: String, default: null },
+  code: { type: String }, // the short address, /s/<code>
 });
+shareSchema.index({ code: 1 }, { unique: true, partialFilterExpression: { code: { $type: "string" } } });
 shareSchema.index({ file_id: 1, revoked_at: 1 });
 
 const apiKeySchema = new mongoose.Schema({
@@ -332,12 +338,70 @@ const tgLinkSchema = new mongoose.Schema({
   code_hash: { type: String, required: true, unique: true },
   user_id: { type: String, required: true, index: true },
   tg_uid: { type: String, default: null, index: true },
+  purpose: { type: String, enum: ["channel", "reset"], default: "channel" }, // "reset": only learn whose Telegram this is
   state: { type: String, enum: ["waiting", "started", "linking", "done"], default: "waiting" },
   error: { type: String, default: null },
   channel_id: { type: String, default: null },
   channel_title: { type: String, default: null },
   created_at: { type: Number, required: true },
   expires_at: { type: Date, required: true, expires: 0 },
+});
+
+// Someone else's access to a file or folder (and everything in it).
+const grantSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  node_id: { type: String, required: true },
+  owner_id: { type: String, required: true },
+  user_id: { type: String, required: true, index: true },
+  role: { type: String, enum: ["viewer", "editor"], required: true },
+  created_at: { type: Number, required: true },
+});
+grantSchema.index({ node_id: 1, user_id: 1 }, { unique: true });
+
+const activitySchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  owner_id: { type: String, required: true },
+  actor_id: { type: String, default: null },
+  actor: { type: String, required: true },
+  action: { type: String, required: true },
+  node_id: { type: String, default: null },
+  name: { type: String, default: null },
+  detail: { type: String, default: null },
+  created_at: { type: Number, required: true },
+  expires_at: { type: Date, default: () => new Date(Date.now() + 180 * 24 * 3600_000), expires: 0 },
+});
+activitySchema.index({ owner_id: 1, _id: -1 });
+
+// Which Telegram messages are encrypted, and the salt their key is made from (see crypt.js).
+const messageKeySchema = new mongoose.Schema({
+  channel: { type: String, required: true },
+  msg_id: { type: Number, required: true },
+  salt: { type: String, required: true },
+  key_id: { type: String, required: true },
+  created_at: { type: Number, required: true },
+});
+messageKeySchema.index({ channel: 1, msg_id: 1 }, { unique: true });
+
+const passwordResetSchema = new mongoose.Schema({
+  secret_hash: { type: String, required: true, unique: true },
+  start_hash: { type: String, required: true, unique: true },
+  code_hash: { type: String, default: null },
+  user_id: { type: String, default: null }, // null: nobody has that handle; the page is not told
+  tries: { type: Number, default: 0 },
+  created_at: { type: Number, required: true },
+  expires_at: { type: Date, required: true, expires: 0 },
+});
+
+const importJobSchema = new mongoose.Schema({
+  user_id: { type: String, required: true, unique: true },
+  channel_id: { type: String, required: true },
+  last_id: { type: Number, required: true },
+  next_id: { type: Number, required: true }, // counts down to 0
+  found: { type: Number, default: 0 },
+  state: { type: String, enum: ["running", "done", "stopped", "failed"], required: true },
+  error: { type: String, default: null },
+  started_at: { type: Number, required: true },
+  updated_at: { type: Number, required: true },
 });
 
 const counterSchema = new mongoose.Schema({
@@ -367,6 +431,11 @@ export const VideoJob = mongoose.model("VideoJob", videoJobSchema);
 export const DropLink = mongoose.model("DropLink", dropLinkSchema);
 export const TgEntity = mongoose.model("TgEntity", tgEntitySchema);
 export const TgLink = mongoose.model("TgLink", tgLinkSchema);
+export const Grant = mongoose.model("Grant", grantSchema);
+export const Activity = mongoose.model("Activity", activitySchema);
+export const MessageKey = mongoose.model("MessageKey", messageKeySchema);
+export const PasswordReset = mongoose.model("PasswordReset", passwordResetSchema);
+export const ImportJob = mongoose.model("ImportJob", importJobSchema);
 export const Counter = mongoose.model("Counter", counterSchema);
 
 // Mongoose builds indexes in the background and keeps quiet when MongoDB refuses one.
@@ -1098,7 +1167,7 @@ export async function createFileNode({
     );
   } else {
     const safeName = await uniqueName(parentId, name, ownerId);
-    await new Node({
+    const doc = new Node({
       id: nodeId,
       parent_id: parentId,
       name: safeName,
@@ -1115,7 +1184,18 @@ export async function createFileNode({
       ...(telegramPostKey ? { telegram_post_key: telegramPostKey } : {}),
       created_at: t,
       updated_at: t,
-    }).save();
+    });
+    try {
+      await doc.save();
+    } catch (e) {
+      // The post is already in the drive. A leftover blob would make the cleanup job delete its message later.
+      if (e.code === 11000 && telegramPostKey && !blobId) {
+        await Promise.all([
+          Chunk.deleteMany({ file_id: nodeId }), FileVersion.deleteMany({ node_id: nodeId }), Blob.deleteOne({ id: targetBlobId }),
+        ]);
+      }
+      throw e;
+    }
   }
 
   const finalNode = await getNode(nodeId);
@@ -1201,11 +1281,10 @@ export async function restoreNode(id, ownerId, deviceId) {
     { $set: { parent_id: parentId, name: safeName, deleted_at: null, version: newVersion, updated_at: t } }
   );
 
-  // Also restore descendants if it was a folder
-  if (node.type === "folder") {
-    const ids = await subtreeIds(node.id, ownerId);
-    await Node.updateMany({ id: { $in: ids }, owner_id: ownerId }, { $set: { deleted_at: null, updated_at: t } });
-  }
+  // Everything that went with it comes back too: what is inside a folder, and the playable parts of videos
+  const ids = await subtreeIds(node.id, ownerId);
+  ids.push(...(await getDerivedFileIds(ids)));
+  await Node.updateMany({ id: { $in: ids }, owner_id: ownerId }, { $set: { deleted_at: null, updated_at: t } });
 
   const freshNode = await getNode(node.id);
 
@@ -1292,7 +1371,7 @@ export async function getFileVersions(nodeId, ownerId) {
 }
 
 export async function getTrash(ownerId) {
-  return Node.find({
+  const rows = await Node.find({
     owner_id: ownerId,
     deleted_at: { $ne: null },
     hidden: { $ne: true },
@@ -1300,6 +1379,9 @@ export async function getTrash(ownerId) {
     .select("id parent_id name type size mime hash version deleted_at updated_at")
     .sort({ deleted_at: -1 })
     .lean();
+  // `inside`: went to the trash together with a folder that is listed as well
+  const ids = new Set(rows.map((r) => r.id));
+  return rows.map((r) => ({ ...r, inside: ids.has(r.parent_id) }));
 }
 
 /* ==========================================================================
@@ -1361,7 +1443,33 @@ export async function verifyAndConsumeSSETicket(ticket) {
    SHARE LINKS
    ========================================================================== */
 
-export async function createShare(fileId, { createdByKeyId = null, expiresInSec = null, expiresAt: fixedExpiry = null } = {}) {
+const CODE_LETTERS = "23456789abcdefghjkmnpqrstuvwxyz"; // nothing that looks like something else
+export const randomShareCode = () => Array.from({ length: 7 }, () => CODE_LETTERS[crypto.randomInt(CODE_LETTERS.length)]).join("");
+
+/** A short address someone picked. Easy to type is easy to guess, so the short ones need a password. */
+export async function claimShareCode(wanted, ownerId, hasPassword) {
+  const fail = (status, message) => Object.assign(new Error(message), { status });
+  const code = String(wanted).trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{2,39}$/.test(code)) throw fail(400, "Use 3 to 40 letters, numbers or dashes for the short name");
+  if (!hasPassword && (code.length < 8 || /^[\d-]+$/.test(code))) {
+    throw fail(400, "Short names and numbers are easy to guess. Add a password, or use 8 or more characters with letters.");
+  }
+  const old = await Share.findOne({ code }).lean();
+  if (old) {
+    // Only your own finished link gives its name back: people may still have the old address of someone else's.
+    const over = old.revoked_at || (old.expires_at && old.expires_at <= now());
+    if (!over || (await getNode(old.file_id))?.owner_id !== ownerId) throw fail(409, `“${code}” is already taken`);
+    await Share.updateOne({ id: old.id }, { $unset: { code: 1 } });
+  }
+  return code;
+}
+
+export const getShareByCode = async (code) => {
+  const share = await Share.findOne({ code: String(code).toLowerCase() }, { id: 1 }).lean();
+  return share && getShare(share.id);
+};
+
+export async function createShare(fileId, { createdByKeyId = null, expiresInSec = null, expiresAt: fixedExpiry = null, password = null, code = null } = {}) {
   const id = crypto.randomBytes(16).toString("base64url");
   const t = now();
   let expiresAt = fixedExpiry;
@@ -1379,6 +1487,8 @@ export async function createShare(fileId, { createdByKeyId = null, expiresInSec 
     expires_at: expiresAt,
     revoked_at: null,
     created_by_key_id: createdByKeyId,
+    ...(code ? { code } : {}),
+    pass_hash: password ? await bcrypt.hash(String(password), 10) : null,
   }).save();
   return id;
 }

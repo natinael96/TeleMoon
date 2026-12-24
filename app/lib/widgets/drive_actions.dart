@@ -39,7 +39,7 @@ String _timeLeft(double seconds) {
 class UploadsPanel extends StatelessWidget {
   const UploadsPanel({super.key});
 
-  static String _label(UploadItem i) => switch (i.state) {
+  static String label(UploadItem i) => switch (i.state) {
         UploadState.waiting => 'waiting',
         UploadState.sending when i.sent == null => 'checking the file…',
         UploadState.sending when i.saved != null =>
@@ -82,7 +82,7 @@ class UploadsPanel extends StatelessWidget {
                       children: [
                         Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
                         Text(
-                          _label(item),
+                          label(item),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: _mono(context).copyWith(color: failed ? scheme.error : null),
@@ -117,19 +117,28 @@ class UploadsPanel extends StatelessWidget {
 }
 
 /// Asks for a name and creates a folder. Returns true if one was created.
-Future<bool> showNewFolderDialog(BuildContext context, String parentId) async =>
-    await showDialog<bool>(context: context, builder: (_) => _NewFolderDialog(parentId)) ?? false;
+Future<bool> showNewFolderDialog(BuildContext context, String parentId) =>
+    askForName(context, title: 'New folder', action: 'Create', save: (name) => ApiService().createFolder(parentId, name));
 
-class _NewFolderDialog extends StatefulWidget {
-  final String parentId;
-  const _NewFolderDialog(this.parentId);
+/// Asks for a name and does [save] with it; errors stay in the box. Returns true if it was saved.
+Future<bool> askForName(BuildContext context,
+        {required String title, required String action, String initial = '', required Future<void> Function(String) save}) async =>
+    await showDialog<bool>(context: context, builder: (_) => _NameDialog(title, action, initial, save)) ?? false;
+
+class _NameDialog extends StatefulWidget {
+  final String title, action, initial;
+  final Future<void> Function(String) save;
+  const _NameDialog(this.title, this.action, this.initial, this.save);
 
   @override
-  State<_NewFolderDialog> createState() => _NewFolderDialogState();
+  State<_NameDialog> createState() => _NameDialogState();
 }
 
-class _NewFolderDialogState extends State<_NewFolderDialog> {
-  final _name = TextEditingController();
+class _NameDialogState extends State<_NameDialog> {
+  late final _name = TextEditingController(text: widget.initial)
+    // Like Explorer: typing replaces the name, not the ending.
+    ..selection = TextSelection(
+        baseOffset: 0, extentOffset: widget.initial.lastIndexOf('.') > 0 ? widget.initial.lastIndexOf('.') : widget.initial.length);
   bool _busy = false;
   String? _error;
 
@@ -139,11 +148,11 @@ class _NewFolderDialogState extends State<_NewFolderDialog> {
     super.dispose();
   }
 
-  Future<void> _create() async {
+  Future<void> _save() async {
     if (_busy || _name.text.trim().isEmpty) return;
     setState(() => _busy = true);
     try {
-      await ApiService().createFolder(widget.parentId, _name.text.trim());
+      await widget.save(_name.text.trim());
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
       if (mounted) {
@@ -157,16 +166,16 @@ class _NewFolderDialogState extends State<_NewFolderDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-        title: const Text('New folder'),
+        title: Text(widget.title),
         content: TextField(
           controller: _name,
           autofocus: true,
-          decoration: InputDecoration(hintText: 'Folder name', errorText: _error),
-          onSubmitted: (_) => _create(),
+          decoration: InputDecoration(hintText: 'Name', errorText: _error),
+          onSubmitted: (_) => _save(),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-          ElevatedButton(onPressed: _busy ? null : _create, child: const Text('Create')),
+          ElevatedButton(onPressed: _busy ? null : _save, child: Text(widget.action)),
         ],
       );
 }
@@ -199,7 +208,7 @@ class _FileSheetState extends State<FileSheet> {
     'uploading': 'storing the playable parts…',
   };
   static const _stopped = {
-    'none': 'This video is stored in pieces. Split it to get parts that play in Telegram too.',
+    'none': 'This video is stored in pieces. Split it to get parts that also play elsewhere.',
     'failed': 'Splitting did not finish. The original is safe.',
     'unavailable': 'Splitting is not available on the server. The original is safe.',
     'too_large': 'This video is larger than the server is set to split. The original is safe.',

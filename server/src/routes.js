@@ -1,4 +1,4 @@
-import { Router } from "express";
+import express, { Router } from "express";
 import crypto from "node:crypto";
 import { once } from "node:events";
 import { createRequire } from "node:module";
@@ -6,6 +6,7 @@ const require = createRequire(import.meta.url);
 const archiver = require("archiver");
 import bcrypt from "bcryptjs";
 import bigInt from "big-integer";
+import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
 import { cfg } from "./config.js";
 import {
@@ -14,11 +15,11 @@ import {
   trashNode, restoreNode, updateNode, getDelta, getSnapshot,
   getFileVersions, getTrash, findVerifiedBlob, registerDevice,
   updateDeviceCursor, getDevices, revokeDevice, createSSETicket,
-  verifyAndConsumeSSETicket, createShare, getShare,
+  verifyAndConsumeSSETicket, createShare, getShare, claimShareCode, getShareByCode, randomShareCode,
   getUserChannelId, setUserChannelAndBackfill, getChunksForNodeOrBlob,
   createDropLink, getDropLinkById, getDropLinkByCode, getDropLinksByFolder, getDropLinksByOwner,
   updateDropLink, deleteDropLink, incrementDropLinkUploadCount,
-  User, Node, Chunk, Upload, Blob, FileVersion,
+  User, Node, Chunk, Upload, Blob, FileVersion, Grant,
   SyncJournal, Device, SseTicket, Share, DropLink, TgEntity, Setting, VideoJob,
 } from "./db.js";
 import {
@@ -33,6 +34,13 @@ import {
   tg, streamRange, connectByLink, listDialogs, resolvePeer, normalizeChannelRef,
 } from "./telegram.js";
 import { linkStatus, startLink } from "./telegram-link.js";
+import {
+  foldersWithin, listPeople, removeGrant, requireAccess, requireChange, requireMoveTarget, setGrant, sharedWith,
+} from "./access.js";
+import { listActivity, record } from "./activity.js";
+import { importStatus, startImport, stopImport } from "./channel-import.js";
+import { finishReset, startReset } from "./password-reset.js";
+import { purgeFileNodesPermanent } from "./jobs.js";
 import {
   getKeepAliveStatus, triggerPing, updateKeepAliveConfig,
 } from "./keepalive.js";
@@ -176,8 +184,10 @@ api.post("/auth/login", authLoginLimiter, async (req, res) => {
     ? await bcrypt.compare(password, user.pass_hash)
     : await bcrypt.compare(password, DUMMY_PASS_HASH).then(() => false);
   if (!user || !valid) {
+    if (user) await record(user.id, { label: "someone" }, "sign_in_failed", { once: true });
     return bad(res, 401, "Invalid handle or password");
   }
+  await record(user.id, user.id, "sign_in");
 
   return res.json({
     token: sign(user),
@@ -252,6 +262,7 @@ api.post("/auth/enter", authSignupLimiter, async (req, res) => {
   if (user) {
     if (!(await bcrypt.compare(password, user.pass_hash)))
       return bad(res, 401, `wrong password for @${handle}`);
+    await record(user.id, user.id, "sign_in");
     return res.json({
       token: sign(user),
       user: {
@@ -291,9 +302,10 @@ api.post("/auth/enter", authSignupLimiter, async (req, res) => {
 });
 
 api.get("/auth/me", auth, async (req, res) => {
-  const user = await User.findOne({ id: req.user.id }, { id: 1, handle: 1, channel_id: 1, telegram_id: 1, is_admin: 1, created_at: 1 }).lean();
+  const user = await User.findOne({ id: req.user.id }, { id: 1, handle: 1, channel_id: 1, telegram_id: 1, tg_uid: 1, is_admin: 1, created_at: 1 }).lean();
   if (!user) return bad(res, 404, "User not found");
-  res.json({ user: { ...user, is_admin: isAdminUser(user) } });
+  const { tg_uid, ...shown } = user;
+  res.json({ user: { ...shown, can_reset: Boolean(tg_uid), is_admin: isAdminUser(user) } });
 });
 
 api.post("/auth/logout", (_req, res) => {
@@ -320,7 +332,28 @@ api.post("/auth/change-password", auth, async (req, res) => {
     { $set: { pass_hash: passHash }, $inc: { token_version: 1 } },
     { new: true }
   ).lean();
+  await record(updated.id, updated.id, "password_changed");
   res.json({ ok: true, token: sign(updated) });
+});
+
+// Forgotten password: the bot sends a code to the Telegram account that belongs to this TeleMoon account.
+const forgotLimiter = rateLimitByIp({ name: "auth-forgot", max: 10, windowMs: 10 * 60_000 });
+const resetLimiter = rateLimitByIp({ name: "auth-reset", max: 30, windowMs: 10 * 60_000 });
+api.post("/auth/forgot", forgotLimiter, async (req, res) => {
+  const handle = String(req.body?.handle || "").trim().replace(/^@/, "").toLowerCase();
+  if (!/^[a-z0-9_]{3,32}$/.test(handle)) return bad(res, 400, "Enter your @handle first");
+  res.status(201).json(await startReset(handle));
+});
+api.post("/auth/reset", resetLimiter, async (req, res) => {
+  const user = await finishReset(req.body || {});
+  await record(user.id, user.id, "password_reset");
+  res.json({
+    token: sign(user),
+    user: {
+      id: user.id, handle: user.handle, channel_id: user.channel_id || null, telegram_id: user.telegram_id || null,
+      is_admin: isAdminUser(user), created_at: user.created_at,
+    },
+  });
 });
 
 api.get("/auth/media-token", auth, async (req, res) => {
@@ -393,7 +426,13 @@ api.post("/user/channel", requireAdmin, async (req, res) => {
 const tgLinkLimiter = rateLimitByIp({ name: "tg-link", max: 20, windowMs: 60_000 });
 api.post("/tg/link", tgLinkLimiter, auth, async (req, res) => {
   try {
-    res.status(201).json(await startLink(req.user.id));
+    const purpose = req.body?.purpose === "reset" ? "reset" : "channel";
+    if (purpose === "reset") {
+      // Whoever holds this Telegram account can take over the TeleMoon account, so an open session is not enough.
+      const me = await User.findOne({ id: req.user.id }, { pass_hash: 1 }).lean();
+      if (!(await bcrypt.compare(String(req.body?.password || ""), me.pass_hash))) return bad(res, 403, "That password is not right");
+    }
+    res.status(201).json(await startLink(req.user.id, purpose));
   } catch (e) {
     bad(res, e.status || 500, e.status ? e.message : "Could not start connecting");
   }
@@ -505,16 +544,82 @@ api.delete("/devices/:id", auth, async (req, res) => {
 /* ---------------------------------------------------- virtual filesystem */
 
 api.get("/nodes/:id/children", auth, async (req, res) => {
-  const folder = await requireOwnedNode(req.params.id, req.user.id, {
+  const { node: folder, role, ownerId, trail, editRoot } = await requireAccess(req.params.id, req.user.id, "viewer", {
     type: "folder",
     allowRoot: true,
   });
-  res.json({ folder, breadcrumb: await breadcrumb(folder.id), children: await children(folder.id, req.user.id) });
+  res.json({
+    folder,
+    role,
+    sharedRoot: editRoot === folder.id, // a guest may work in this folder, but not rename or delete it
+    breadcrumb: trail || (await breadcrumb(folder.id)),
+    children: await children(folder.id, ownerId),
+  });
+});
+
+/* ------------------------------------------------- sharing with people */
+
+api.get("/shared", auth, async (req, res) => {
+  res.json({ shared: await sharedWith(req.user.id) });
+});
+
+api.delete("/shared/:id", auth, async (req, res) => {
+  const { deletedCount } = await Grant.deleteOne({ node_id: req.params.id, user_id: req.user.id });
+  if (!deletedCount) return bad(res, 404, "This is not shared with you");
+  res.json({ ok: true });
+});
+
+const linkOf = (s) => ({
+  id: s.id, code: s.code || null, createdAt: s.created_at, expiresAt: s.expires_at, hasPassword: Boolean(s.pass_hash), viaApi: Boolean(s.created_by_key_id),
+});
+
+api.get("/nodes/:id/sharing", auth, async (req, res) => {
+  const node = await requireOwnedNode(req.params.id, req.user.id);
+  const links = await Share.find({
+    file_id: node.id, revoked_at: null, $or: [{ expires_at: null }, { expires_at: { $gt: now() } }],
+  }).sort({ created_at: -1 }).lean();
+  res.json({ people: await listPeople(node.id), links: links.map(linkOf) });
+});
+
+const peopleLimiter = rateLimitByIp({ name: "share-people", max: 30, windowMs: 60_000 });
+api.put("/nodes/:id/people", peopleLimiter, auth, async (req, res) => {
+  const node = await requireOwnedNode(req.params.id, req.user.id);
+  const role = req.body?.role || "viewer";
+  const person = await setGrant(node, req.user.id, req.body?.handle, role);
+  await record(req.user.id, req.user.id, "share_person", { node, detail: `@${person.handle} · ${role}` });
+  emitSyncChange(person.id, 0);
+  res.json({ people: await listPeople(node.id) });
+});
+
+api.delete("/nodes/:id/people/:handle", auth, async (req, res) => {
+  const node = await requireOwnedNode(req.params.id, req.user.id);
+  const person = await removeGrant(node.id, req.params.handle);
+  await record(req.user.id, req.user.id, "unshare_person", { node, detail: `@${person.handle}` });
+  emitSyncChange(person.id, 0);
+  res.json({ people: await listPeople(node.id) });
+});
+
+/* ------------------------------------------ activity and channel import */
+
+api.get("/activity", auth, async (req, res) => {
+  const before = req.query.before ? String(req.query.before) : null;
+  if (before && !mongoose.isValidObjectId(before)) return bad(res, 400, "invalid page");
+  res.json(await listActivity(req.user.id, { before, limit: req.query.limit }));
+});
+
+api.get("/tg/import", auth, async (req, res) => {
+  res.set("Cache-Control", "no-store").json(await importStatus(req.user.id));
+});
+api.post("/tg/import", tgLinkLimiter, auth, async (req, res) => {
+  res.status(202).json(await startImport(req.user.id));
+});
+api.delete("/tg/import", auth, async (req, res) => {
+  res.json(await stopImport(req.user.id));
 });
 
 api.post("/folders", auth, async (req, res) => {
   const { parentId, name } = req.body || {};
-  await requireOwnedNode(parentId, req.user.id, { type: "folder", allowRoot: true });
+  const { ownerId } = await requireAccess(parentId, req.user.id, "editor", { type: "folder", allowRoot: true });
   const clean = String(name || "").trim().replace(/[/\\]/g, "-");
   if (!clean) return bad(res, 400, "name required");
 
@@ -522,11 +627,12 @@ api.post("/folders", auth, async (req, res) => {
   const { node, cursor } = await createFolderNode({
     parentId,
     name: clean,
-    ownerId: req.user.id,
+    ownerId,
     deviceId,
   });
 
-  emitSyncChange(req.user.id, cursor);
+  emitSyncChange(ownerId, cursor);
+  await record(ownerId, req.user.id, "create_folder", { node });
   res.json(node);
 });
 
@@ -536,15 +642,19 @@ api.patch("/nodes/:id", auth, async (req, res) => {
   const deviceId = req.headers["x-device-id"] || req.body?.deviceId || null;
 
   try {
+    const { node: old, ownerId } = await requireChange(req.params.id, req.user.id);
+    if (parentId !== undefined && parentId !== old.parent_id) await requireMoveTarget(parentId, req.user.id, ownerId);
     const { node, cursor } = await updateNode({
       id: req.params.id,
       name,
       parentId,
-      ownerId: req.user.id,
+      ownerId,
       deviceId,
       ifMatchVersion: ifMatch,
     });
-    emitSyncChange(req.user.id, cursor);
+    emitSyncChange(ownerId, cursor);
+    if (node.parent_id !== old.parent_id) await record(ownerId, req.user.id, "move", { node });
+    else if (node.name !== old.name) await record(ownerId, req.user.id, "rename", { node, detail: `was ${old.name}` });
     res.json(node);
   } catch (e) {
     if (e.code === "VERSION_CONFLICT") {
@@ -560,8 +670,12 @@ api.delete("/nodes/:id", auth, async (req, res) => {
   const deviceId = req.headers["x-device-id"] || null;
 
   try {
-    const { trashed, cursor } = await trashNode(req.params.id, req.user.id, deviceId, ifMatch);
-    emitSyncChange(req.user.id, cursor);
+    // The owner may repeat a delete (the apps do); guests only reach what is still there.
+    const own = await Node.findOne({ id: req.params.id, owner_id: req.user.id }).lean();
+    const { node, ownerId } = own ? { node: own, ownerId: req.user.id } : await requireChange(req.params.id, req.user.id);
+    const { trashed, cursor } = await trashNode(node.id, ownerId, deviceId, ifMatch);
+    emitSyncChange(ownerId, cursor);
+    if (!node.deleted_at) await record(ownerId, req.user.id, "trash", { node });
     res.json({ ok: true, trashed, cursor });
   } catch (e) {
     if (e.code === "VERSION_CONFLICT") {
@@ -577,6 +691,7 @@ api.post("/nodes/:id/restore", auth, async (req, res) => {
   try {
     const { node, cursor } = await restoreNode(req.params.id, req.user.id, deviceId);
     emitSyncChange(req.user.id, cursor);
+    await record(req.user.id, req.user.id, "restore", { node });
     res.json(node);
   } catch (e) {
     bad(res, e.status || 500, e.message);
@@ -586,6 +701,16 @@ api.post("/nodes/:id/restore", auth, async (req, res) => {
 // Trash view
 api.get("/trash", auth, async (req, res) => {
   res.json({ trash: await getTrash(req.user.id) });
+});
+
+// Delete for good, with the messages in Telegram. Only from the trash.
+api.delete("/trash/:id", auth, async (req, res) => {
+  const node = await requireOwnedNode(req.params.id, req.user.id, { includeDeleted: true });
+  if (!node.deleted_at) return bad(res, 409, "Move it to the trash first");
+  if (!tg.client) return bad(res, 503, tg.error || "Telegram storage offline");
+  await purgeFileNodesPermanent(await subtreeIds(node.id, req.user.id));
+  await record(req.user.id, req.user.id, "delete_forever", { node });
+  res.json({ ok: true });
 });
 
 // Version history
@@ -610,10 +735,16 @@ api.get("/search", auth, async (req, res) => {
 });
 
 api.post("/nodes/:id/share", auth, async (req, res) => {
-  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file" });
+  const node = await requireOwnedNode(req.params.id, req.user.id); // a folder is downloaded as a zip
   const expiresInSec = req.body?.expiresInSec ?? null;
-  const shareId = await createShare(node.id, { expiresInSec });
-  res.json({ shareId });
+  const password = req.body?.password ? String(req.body.password) : null;
+  if (password && password.length < 4) return bad(res, 400, "Use at least 4 characters for the link's password");
+  const code = req.body?.code ? await claimShareCode(req.body.code, req.user.id, Boolean(password)) : randomShareCode();
+  const shareId = await createShare(node.id, { expiresInSec, password, code }).catch((e) => {
+    throw e.code === 11000 ? Object.assign(new Error("That short name was just taken. Try again."), { status: 409 }) : e;
+  });
+  await record(req.user.id, req.user.id, "link_created", { node });
+  res.json({ shareId, link: linkOf(await getShare(shareId)) });
 });
 
 /* ---------------------------------------------------- drop / upload links */
@@ -891,6 +1022,7 @@ api.delete("/drop/:code/uploads/:id", verifyDropTicket, async (req, res) => {
 });
 
 api.get("/folders/tree", auth, async (req, res) => {
+  if (req.query.within) return res.json(await foldersWithin(String(req.query.within), req.user.id));
   const folders = await Node.find({
     type: "folder",
     deleted_at: null,
@@ -975,21 +1107,25 @@ api.post("/nodes/move", auth, async (req, res) => {
   let lastCursor = 0;
   const deviceId = req.headers["x-device-id"] || null;
 
+  const { ownerId } = await requireAccess(target.id, req.user.id, "editor", { type: "folder", allowRoot: true });
   for (const id of ids) {
     try {
-      const { cursor } = await updateNode({
+      const change = await requireChange(id, req.user.id);
+      if (change.ownerId !== ownerId) continue;
+      const { node, cursor } = await updateNode({
         id,
         parentId: target.id,
-        ownerId: req.user.id,
+        ownerId,
         deviceId,
       });
       moved++;
       lastCursor = cursor;
+      await record(ownerId, req.user.id, "move", { node });
     } catch (_) {}
   }
 
   if (moved > 0 && lastCursor) {
-    emitSyncChange(req.user.id, lastCursor);
+    emitSyncChange(ownerId, lastCursor);
   }
   res.json({ ok: true, moved });
 });
@@ -1002,13 +1138,15 @@ api.post("/uploads", auth, async (req, res) => {
     deviceId, replaceNodeId, baseVersion, onNameConflict,
   } = req.body || {};
 
-  await requireOwnedNode(parentId, req.user.id, { type: "folder", allowRoot: true });
+  const { ownerId } = await requireAccess(parentId, req.user.id, "editor", { type: "folder", allowRoot: true });
+  const guest = ownerId !== req.user.id;
   if (!name || !(Number.isFinite(size) && size >= 0))
     return bad(res, 400, "name and size required");
 
   // Check ownership and version conflict early if replacing a node
   if (replaceNodeId) {
-    const existing = await requireOwnedNode(replaceNodeId, req.user.id, {
+    if (guest) await requireAccess(replaceNodeId, req.user.id, "editor", { type: "file" });
+    const existing = await requireOwnedNode(replaceNodeId, ownerId, {
       type: "file",
       includeDeleted: true,
     });
@@ -1023,8 +1161,9 @@ api.post("/uploads", auth, async (req, res) => {
     }
   }
 
-  // Instant Deduplication check (per-user, verified blob match)
-  if (hash && size > 0) {
+  // Instant Deduplication check (per-user, verified blob match). Not for guests: knowing a hash must not
+  // be enough to get at a file the owner did not share.
+  if (hash && size > 0 && !guest) {
     const verifiedBlob = await findVerifiedBlob(req.user.id, hash, size);
     if (verifiedBlob) {
       try {
@@ -1043,6 +1182,7 @@ api.post("/uploads", auth, async (req, res) => {
         });
 
         emitSyncChange(req.user.id, cursor);
+        await record(req.user.id, req.user.id, replaceNodeId ? "new_version" : "upload", { node });
         return res.json({ dedup: true, node, cursor });
       } catch (e) {
         if (e.code === "VERSION_CONFLICT") {
@@ -1059,7 +1199,8 @@ api.post("/uploads", auth, async (req, res) => {
       parent_id: parentId,
       size,
       mime: mime || null,
-      user_id: req.user.id,
+      user_id: ownerId,
+      actor_id: guest ? req.user.id : null,
       hash: hash || null,
       base_version: baseVersion !== undefined ? Number(baseVersion) : null,
       replace_node_id: replaceNodeId || null,
@@ -1096,10 +1237,19 @@ async function uploadReply(res, step) {
 
 async function loadUpload(req, res) {
   const up = await Upload.findOne({ id: req.params.id }).lean();
-  if (!up) bad(res, 404, "upload not found");
-  else if (up.user_id !== req.user.id) bad(res, 403, "Forbidden");
-  else return up;
-  return null;
+  if (!up) {
+    bad(res, 404, "upload not found");
+    return null;
+  }
+  if ((up.actor_id || up.user_id) !== req.user.id) {
+    bad(res, 403, "Forbidden");
+    return null;
+  }
+  // Access may have been taken away since the upload began. Cancelling stays possible.
+  if (up.actor_id && up.status !== "completed" && req.method !== "DELETE") {
+    await requireAccess(up.parent_id, req.user.id, "editor", { type: "folder" });
+  }
+  return up;
 }
 
 api.put("/uploads/:id/parts/:idx", auth, async (req, res) => {
@@ -1156,13 +1306,13 @@ async function describeSegments(node) {
 }
 
 api.get("/files/:id/segments", auth, async (req, res) => {
-  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file" });
+  const { node } = await requireAccess(req.params.id, req.user.id, "viewer", { type: "file" });
   res.json(await describeSegments(node));
 });
 
 // Start (or retry) splitting, including for big videos uploaded before this existed.
 api.post("/files/:id/segments", auth, async (req, res) => {
-  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file" });
+  const { node } = await requireAccess(req.params.id, req.user.id, "editor", { type: "file" });
   const { eligible, status } = await describeSegments(node);
   if (!eligible) return bad(res, 400, "This file does not need splitting");
   if (["none", "failed", "unavailable", "too_large"].includes(status)) {
@@ -1338,8 +1488,14 @@ async function serveNodeContent(req, res, node, { blobIdOverride = null, sizeOve
 }
 
 api.get("/files/:id/content", authMedia, async (req, res) => {
-  const node = await requireOwnedNode(req.params.id, req.user.id, { type: "file" });
+  const { node, role, ownerId } = await requireAccess(req.params.id, req.user.id, "viewer", { type: "file" });
+  // The owner looking at their own files is not worth a line; someone else seeing them always is.
+  if (req.query.dl === "1" || role !== "owner") {
+    const shown = node.hidden ? (await getNode(node.source_file_id)) || node : node;
+    await record(ownerId, req.user.id, req.query.dl === "1" ? "download" : "open", { node: shown, once: true });
+  }
   if (req.query.version !== undefined) {
+    if (role !== "owner") return bad(res, 403, "Only the owner can open older versions");
     const ver = await FileVersion.findOne({
       node_id: node.id,
       version: Number(req.query.version),
@@ -1384,14 +1540,72 @@ api.get(["/share/:id/content", "/share/:id/content/:filename"], async (req, res)
   setPublicShareHeaders(res);
   const share = await getShare(req.params.id);
   if (!share) return bad(res, 404, "share link not found");
-  serveNodeContent(req, res, await getNode(share.file_id));
+  if (share.pass_hash && !openedWithPassword(share, req.query.k)) return askSharePassword(req, res, share);
+  const node = await getNode(share.file_id);
+  if (node && !node.deleted_at && !share.created_by_key_id) {
+    await record(node.owner_id, { label: "someone with the link" }, "link_opened", { node, once: true });
+  }
+  if (node?.type === "folder" && !node.deleted_at) return sendFolderZip(req, res, node, node.owner_id);
+  await serveNodeContent(req, res, node);
+});
+
+/* A link with a password first shows a small page asking for it, then goes on with a pass that lasts 6 hours. */
+
+function openedWithPassword(share, pass) {
+  try {
+    return jwt.verify(String(pass || ""), cfg.jwtSecret, { audience: "telemoon:share", issuer: "telemoon" }).sid === share.id;
+  } catch (_) {
+    return false;
+  }
+}
+
+function askSharePassword(req, res, share, wrong = false) {
+  res.status(401).set("Cache-Control", "no-store");
+  if (!req.accepts(["json", "html"]) || req.accepts(["json", "html"]) === "json") {
+    return res.json({ error: "This link needs a password", code: "PASSWORD_NEEDED" });
+  }
+  res.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+  res.type("html").send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TeleMoon</title><style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0E1220;color:#E9ECFA;font:16px/1.5 system-ui,sans-serif}
+form{box-sizing:border-box;width:min(360px,calc(100vw - 32px));padding:24px;background:#171C30;border:1px solid #262D4A;border-radius:16px;display:grid;gap:12px}
+h1{margin:0;font-size:1.3rem}input,button{font:inherit;padding:10px 12px;border-radius:10px;border:1px solid #262D4A;background:#0E1220;color:inherit}
+button{background:#F0D9A8;color:#0E1220;font-weight:600;border:0;cursor:pointer}:focus-visible{outline:2px solid #F0D9A8;outline-offset:2px}p{margin:0;color:#FF9A9A}
+</style><form method="post" action="/api/share/${share.id}/unlock"><h1>This file has a password</h1>
+<label for="p">Ask the person who sent you the link.</label><input id="p" name="password" type="password" required autofocus autocomplete="off">
+${wrong ? '<p role="alert">That password is not right.</p>' : ""}<button>Open</button></form></html>`);
+}
+
+/** /s/<code>: the address people see. Mounted outside /api. */
+const shortLimiter = rateLimitByIp({ name: "share-short", max: 60, windowMs: 60_000 });
+export const shortLinks = Router();
+shortLinks.get("/:code", shortLimiter, wrapAsync(async (req, res) => {
+  res.set({ "Cache-Control": "no-store", "X-Robots-Tag": "noindex" });
+  const share = await getShareByCode(req.params.code);
+  if (!share) return res.status(404).type("text").send("This link does not exist or was turned off.");
+  res.redirect(302, `/api/share/${share.id}/content${req.query.dl === "1" ? "?dl=1" : ""}`);
+}));
+
+const unlockLimiter = rateLimitByIp({ name: "share-unlock", max: 15, windowMs: 60_000 });
+const unlockLinkLimiter = rateLimitByIp({ name: "share-unlock-link", max: 60, windowMs: 60_000, by: (req) => req.params.id });
+api.post("/share/:id/unlock", unlockLimiter, unlockLinkLimiter, express.urlencoded({ extended: false, limit: "4kb" }), async (req, res) => {
+  const share = await getShare(req.params.id);
+  if (!share?.pass_hash) return bad(res, 404, "share link not found");
+  if (!(await bcrypt.compare(String(req.body?.password || ""), share.pass_hash))) return askSharePassword(req, res, share, true);
+  const pass = jwt.sign({ sid: share.id }, cfg.jwtSecret, { audience: "telemoon:share", issuer: "telemoon", expiresIn: "6h" });
+  res.redirect(303, `/api/share/${share.id}/content?k=${pass}`);
 });
 
 api.get("/folders/:id/download", authMedia, async (req, res) => {
-  const rootFolder = await requireOwnedNode(req.params.id, req.user.id, {
+  const { node: rootFolder, ownerId } = await requireAccess(req.params.id, req.user.id, "viewer", {
     type: "folder",
     allowRoot: true,
   });
+  if (tg.client) await record(ownerId, req.user.id, "download", { node: rootFolder });
+  await sendFolderZip(req, res, rootFolder, ownerId);
+});
+
+async function sendFolderZip(req, res, rootFolder, ownerId) {
   if (!tg.client) return bad(res, 503, tg.error || "Telegram storage not connected");
 
   let peer = tg.channel;
@@ -1414,6 +1628,8 @@ api.get("/folders/:id/download", authMedia, async (req, res) => {
     "Content-Disposition": `attachment; filename="${safeAscii}.zip"; filename*=UTF-8''${encodedName}.zip`,
   });
 
+  if (req.method === "HEAD") return res.end();
+
   const archive = new archiver.ZipArchive({ zlib: { level: 1 } });
   archive.on("error", (err) => console.error("[zip error]", err));
   archive.pipe(res);
@@ -1423,7 +1639,7 @@ api.get("/folders/:id/download", authMedia, async (req, res) => {
 
   async function addFolder(folderId, basePath) {
     if (closed) return;
-    const folderChildren = await children(folderId, req.user.id);
+    const folderChildren = await children(folderId, ownerId);
     for (const child of folderChildren) {
       if (closed) return;
       const childPath = basePath ? `${basePath}/${child.name}` : child.name;
@@ -1474,7 +1690,7 @@ api.get("/folders/:id/download", authMedia, async (req, res) => {
   } finally {
     archive.finalize();
   }
-});
+}
 
 rawApi.use((err, _req, res, _next) => {
   if (res.headersSent) return;

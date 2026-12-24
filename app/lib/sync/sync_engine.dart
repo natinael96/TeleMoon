@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
-import '../chunked_upload.dart' show ChunkedUploadException, UploadCancelled;
+import '../chunked_upload.dart' show ChunkedUploadException, SpeedMeter, UploadCancelled, UploadPaused;
 import 'models.dart';
 import 'planner.dart';
 import 'scanner.dart';
@@ -16,6 +16,17 @@ enum SyncStatus {
   syncing,
   paused,
   error,
+}
+
+/// The file on its way right now.
+class SyncTransfer {
+  final int done;
+  final int total;
+  final double speed;
+
+  /// All bytes left this device; the server is still handing them to Telegram.
+  final bool saving;
+  const SyncTransfer(this.done, this.total, this.speed, {this.saving = false});
 }
 
 class SyncEngineState {
@@ -39,6 +50,11 @@ class SyncEngineState {
   /// What could not be synced last time, one line per item.
   final List<String> problems;
 
+  final SyncTransfer? transfer;
+
+  /// The last few things that were synced, newest first, like "Uploaded a.mp4".
+  final List<String> recent;
+
   SyncEngineState({
     this.status = SyncStatus.idle,
     this.message = 'Idle',
@@ -53,6 +69,8 @@ class SyncEngineState {
     this.linkedFolders = const {},
     this.autoSync = false,
     this.problems = const [],
+    this.transfer,
+    this.recent = const [],
   });
 
   SyncEngineState copyWith({
@@ -69,6 +87,8 @@ class SyncEngineState {
     Map<String, String>? linkedFolders,
     bool? autoSync,
     List<String>? problems,
+    SyncTransfer? Function()? transfer,
+    List<String>? recent,
   }) {
     return SyncEngineState(
       status: status ?? this.status,
@@ -84,6 +104,8 @@ class SyncEngineState {
       linkedFolders: linkedFolders ?? this.linkedFolders,
       autoSync: autoSync ?? this.autoSync,
       problems: problems ?? this.problems,
+      transfer: transfer == null ? this.transfer : transfer(),
+      recent: recent ?? this.recent,
     );
   }
 }
@@ -111,6 +133,15 @@ class SyncEngine {
   int _generation = 0;
   Future<void>? _running;
   bool _runningLinkedOnly = false;
+  bool _yieldNow = false;
+
+  /// Uploads that stepped aside. The server may finish storing one before the next look, which then only finds it.
+  final _steppedAside = <String>{};
+  bool _paused = false;
+  bool get isPaused => _paused;
+
+  /// How long one upload may keep the others waiting. Then new files get a look first, and it goes on.
+  Duration uploadTurn = const Duration(minutes: 2);
   Future<void> _ready = Future.value();
 
   Set<String> _trackedPaths = {};
@@ -257,7 +288,29 @@ class SyncEngine {
     _generation++;
     await _running;
     await change();
-    state.value = state.value.copyWith(status: SyncStatus.idle, message: 'Ready', problems: const []);
+    _showRest();
+  }
+
+  void _showRest() => state.value = state.value.copyWith(
+      status: _paused ? SyncStatus.paused : SyncStatus.idle,
+      message: _paused ? 'Syncing is paused' : 'Ready',
+      transfer: () => null,
+      problems: const []);
+
+  /// Stops syncing until [resume] or "Sync now". A file on its way continues later where it stopped.
+  void pause() {
+    _paused = true;
+    _generation++;
+    _updateTimer();
+    _showRest();
+  }
+
+  Future<void> resume() async {
+    if (!_paused) return;
+    _paused = false;
+    _showRest();
+    await _running;
+    _updateTimer();
   }
 
   /// Another folder on this device now stands for [norm]. Without forgetting what was here, everything
@@ -318,6 +371,33 @@ class SyncEngine {
     return changed;
   }
 
+  /// The linked folder that holds [rel], if any: its drive path and its place on this device.
+  MapEntry<String, String>? _linkOf(String rel) {
+    MapEntry<String, String>? best;
+    final key = rel.toLowerCase();
+    for (final l in _links.entries) {
+      final k = l.key.toLowerCase();
+      if ((key == k || key.startsWith('$k/')) && k.length > (best?.key.length ?? -1)) best = l;
+    }
+    return best;
+  }
+
+  String? _placeOf(String rel, String root) {
+    final clean = rel.replaceAll('\\', '/').trim();
+    if (clean.isEmpty) return null;
+    final link = _linkOf(clean);
+    if (link != null) {
+      if (clean.length == link.key.length) return link.value;
+      final inside = p.normalize(p.join(link.value, clean.substring(link.key.length + 1)));
+      return p.isWithin(link.value, inside) ? inside : null;
+    }
+    final candidate = p.normalize(p.join(root, clean));
+    return p.isWithin(root, candidate) ? candidate : null;
+  }
+
+  /// Where the drive item [rel] is on this device, whether or not it is there yet.
+  String? localPathOf(String rel) => _syncRoot == null ? null : _placeOf(rel, _syncRoot!.path);
+
   // ------------------------------------------------------------ setup
 
   /// Points the engine at a server, account and folder. Calling it again with the same values is free.
@@ -330,10 +410,11 @@ class SyncEngine {
     final root = p.normalize(p.absolute(syncRoot.path));
     if (_api?.baseUrl == baseUrl && _api?.token == token && _syncRoot?.path == root) return;
     _generation++;
+    _paused = false;
     _api = SyncApiClient(baseUrl: baseUrl, token: token, deviceId: deviceId);
     _syncRoot = Directory(root);
     state.value = state.value.copyWith(
-      syncRoot: root, status: SyncStatus.idle, message: 'Ready', conflicts: const [], problems: const []);
+      syncRoot: root, status: SyncStatus.idle, message: 'Ready', transfer: () => null, recent: const [], conflicts: const [], problems: const []);
     _ready = _openScope(_ready, _running, '$baseUrl|${_accountId(token)}', root);
     unawaited(_ready.then((_) => _updateTimer(), onError: (_) {}));
   }
@@ -344,7 +425,8 @@ class SyncEngine {
     _api = null;
     _periodicTimer?.cancel();
     _periodicTimer = null;
-    state.value = state.value.copyWith(status: SyncStatus.idle, message: 'Idle', problems: const []);
+    _paused = false;
+    state.value = state.value.copyWith(status: SyncStatus.idle, message: 'Idle', transfer: () => null, recent: const [], problems: const []);
   }
 
   /// What is on this device only means something for one account and one folder. When either changes, the
@@ -384,32 +466,45 @@ class SyncEngine {
   void _updateTimer() {
     _periodicTimer?.cancel();
     _periodicTimer = null;
-    if (!isConfigured || (!state.value.autoSync && _links.isEmpty)) return;
+    if (_paused || !isConfigured || (!state.value.autoSync && _links.isEmpty)) return;
     _periodicTimer = Timer.periodic(const Duration(seconds: 30), (_) => _syncByItself());
     unawaited(_syncByItself());
   }
 
   /// Picking a folder to track is asking for that folder to be kept up to date. It is not asking for the
   /// rest of the drive to be copied here; "Keep in sync" is.
-  Future<void> _syncByItself() => sync(linkedOnly: !state.value.autoSync);
+  Future<void> _syncByItself() => _start(!state.value.autoSync);
 
   /// Phones pause timers in the background, so catch up when the app is opened again.
   void onAppResumed() {
-    if (isConfigured && (state.value.autoSync || _links.isNotEmpty)) unawaited(_syncByItself());
+    if (!_paused && isConfigured && (state.value.autoSync || _links.isNotEmpty)) unawaited(_syncByItself());
   }
 
   // ------------------------------------------------------------ one sync
 
   /// Runs one sync, of everything or only of the folders linked from elsewhere on this device. A call
-  /// during a running sync waits for that one.
-  Future<void> sync({bool linkedOnly = false}) {
-    final running = _running;
-    if (running != null) return linkedOnly || !_runningLinkedOnly ? running : running.then((_) => sync());
-    _runningLinkedOnly = linkedOnly;
-    return _running = _sync(linkedOnly).whenComplete(() => _running = null);
+  /// during a running sync makes that one look for new files before it goes on with a long upload.
+  Future<void> sync({bool linkedOnly = false}) async {
+    final paused = _paused;
+    if (paused) await resume();
+    _yieldNow = true;
+    await _start(linkedOnly);
   }
 
-  Future<void> _sync(bool linkedOnly) async {
+  Future<void> _start(bool linkedOnly) {
+    final running = _running;
+    if (running != null) {
+      if (!linkedOnly && _runningLinkedOnly) {
+        _runningLinkedOnly = false;
+        _yieldNow = true;
+      }
+      return running;
+    }
+    _runningLinkedOnly = linkedOnly;
+    return _running = _sync().whenComplete(() => _running = null);
+  }
+
+  Future<void> _sync() async {
     final api = _api;
     final root = _syncRoot;
     final generation = _generation;
@@ -422,15 +517,20 @@ class SyncEngine {
         status: SyncStatus.syncing, message: 'Checking for changes...', completedOps: 0, totalOps: 0));
     try {
       await _ready;
-      final run = _SyncRun(this, api, root, generation, linkedOnly);
-      await run.execute(show);
+      late _SyncRun run;
+      do {
+        _yieldNow = false;
+        run = _SyncRun(this, api, root, generation, _runningLinkedOnly);
+        await run.execute(show);
+      } while (run.more || _yieldNow);
       final n = run.problems.length;
       show(state.value.copyWith(
         status: n == 0 ? SyncStatus.idle : SyncStatus.error,
         message: n == 0
-            ? (linkedOnly ? 'Tracked folders are up to date' : 'All files up to date')
+            ? (_runningLinkedOnly ? 'Tracked folders are up to date' : 'All files up to date')
             : '$n ${n == 1 ? 'item' : 'items'} could not sync. The rest is up to date.',
         problems: run.problems,
+        transfer: () => null,
         lastSyncTime: DateTime.now(),
       ));
     } on _Stopped {
@@ -439,14 +539,15 @@ class SyncEngine {
       return;
     } on SyncApiException catch (e) {
       if (e.status == 401) {
-        show(state.value.copyWith(status: SyncStatus.error, message: 'Please sign in again'));
+        show(state.value.copyWith(status: SyncStatus.error, message: 'Please sign in again', transfer: () => null));
         if (generation == _generation) onUnauthorized?.call();
       } else {
-        show(state.value.copyWith(status: SyncStatus.error, message: 'Sync stopped: ${e.message}'));
+        show(state.value.copyWith(status: SyncStatus.error, message: 'Sync stopped: ${e.message}', transfer: () => null));
       }
     } catch (e) {
       show(state.value.copyWith(
           status: SyncStatus.error,
+          transfer: () => null,
           message: _isOffline(e) ? 'Cannot reach the server. Will try again.' : 'Sync stopped: $e'));
     }
   }
@@ -462,6 +563,9 @@ class _SyncRun {
   final int generation;
   final bool linkedOnly;
   final List<String> problems = [];
+
+  /// A long upload stepped aside; run again to go on with it.
+  bool more = false;
   _SyncRun(this.engine, this.api, this.root, this.generation, this.linkedOnly);
 
   SyncDB get _db => engine._db;
@@ -470,15 +574,7 @@ class _SyncRun {
   /// Downloads land next to where they belong: a rename cannot cross to another disk.
   Directory _tempIn(String folder) => Directory(p.join(folder, '.telemoon-tmp'));
 
-  /// The linked folder that holds [rel], if any: its drive path and its place on this device.
-  MapEntry<String, String>? _linkOf(String rel) {
-    MapEntry<String, String>? best;
-    for (final l in engine._links.entries) {
-      final k = _key(l.key);
-      if ((_key(rel) == k || _key(rel).startsWith('$k/')) && k.length > (best?.key.length ?? -1)) best = l;
-    }
-    return best;
-  }
+  MapEntry<String, String>? _linkOf(String rel) => engine._linkOf(rel);
 
   bool get _stopped => generation != engine._generation;
   void _check() {
@@ -513,16 +609,25 @@ class _SyncRun {
     }
     ops.insertAll(ops.takeWhile((o) => o.kind == SyncOpKind.mkdirRemote || o.kind == SyncOpKind.mkdirLocal || o.kind == SyncOpKind.adopt).length, _localMoves(ops));
     final byId = {for (final e in entries) e.entryId: e};
+    _smallFirst(ops, byId);
     for (var i = 0; i < ops.length; i++) {
       _check();
       final entry = byId[ops[i].entryId];
-      if (entry == null) continue;
+      if (entry == null || (more && ops[i].kind == SyncOpKind.upload)) continue;
       show(engine.state.value.copyWith(
           message: '${_verb(ops[i].kind)} ${p.basename(entry.localRelPath ?? entry.remoteName ?? '')}',
+          transfer: () => null,
           completedOps: i,
           totalOps: ops.length));
       try {
+        final name = p.basename(entry.localRelPath ?? entry.remoteName ?? '');
         await _apply(ops[i], entry);
+        final was = engine._steppedAside.remove(name);
+        final did = _done(was && ops[i].kind == SyncOpKind.adopt ? SyncOpKind.upload : ops[i].kind);
+        if (did != null) show(engine.state.value.copyWith(recent: ['$did $name', ...engine.state.value.recent].take(5).toList()));
+      } on UploadPaused {
+        more = true;
+        engine._steppedAside.add(p.basename(entry.localRelPath ?? ''));
       } on SyncApiException catch (e) {
         if (e.status == 401) rethrow;
         // Someone changed it a moment ago: the next sync sees the new version and decides again.
@@ -534,11 +639,49 @@ class _SyncRun {
         _problem(entry, e.osError?.message ?? e.message);
       }
     }
-    show(engine.state.value.copyWith(completedOps: ops.length, totalOps: ops.length));
+    show(engine.state.value.copyWith(completedOps: ops.length, totalOps: ops.length, transfer: () => null));
     for (final folder in [root.path, ...engine._links.values]) {
       final temp = _tempIn(folder);
       if (await temp.exists()) await temp.delete(recursive: true).catchError((_) => temp);
     }
+  }
+
+  /// One long video must not hold up a hundred small files.
+  static void _smallFirst(List<SyncOp> ops, Map<int?, SyncEntry> byId) {
+    int size(SyncOp o) {
+      final e = byId[o.entryId];
+      return (o.kind == SyncOpKind.upload ? e?.localSize : e?.remoteSize) ?? 0;
+    }
+
+    final at = [for (var i = 0; i < ops.length; i++) if (ops[i].kind == SyncOpKind.upload || ops[i].kind == SyncOpKind.download) i];
+    final sorted = [for (final i in at) ops[i]]..sort((a, b) => size(a).compareTo(size(b)));
+    for (var n = 0; n < at.length; n++) {
+      ops[at[n]] = sorted[n];
+    }
+  }
+
+  static String? _done(SyncOpKind k) => switch (k) {
+        SyncOpKind.upload => 'Uploaded',
+        SyncOpKind.download => 'Downloaded',
+        SyncOpKind.deleteLocal || SyncOpKind.deleteRemote => 'Removed',
+        SyncOpKind.moveRemote => 'Moved',
+        _ => null,
+      };
+
+  /// Shows how far a file is, a few times a second at most.
+  void Function(int done, int total, {bool saving}) _progress() {
+    final meter = SpeedMeter();
+    var told = DateTime(0);
+    var wasSaving = false;
+    return (done, total, {saving = false}) {
+      final now = DateTime.now();
+      if (_stopped || (saving == wasSaving && now.difference(told) < const Duration(milliseconds: 400))) return;
+      told = now;
+      if (saving != wasSaving) meter.reset();
+      wasSaving = saving;
+      final speed = meter.add(done);
+      engine.state.value = engine.state.value.copyWith(transfer: () => SyncTransfer(done, total, speed, saving: saving));
+    };
   }
 
   static String _verb(SyncOpKind k) => switch (k) {
@@ -965,18 +1108,7 @@ class _SyncRun {
 
   // ---------------------------------------------------------- doing it
 
-  String? _local(String rel) {
-    final clean = rel.replaceAll('\\', '/').trim();
-    if (clean.isEmpty) return null;
-    final link = _linkOf(clean);
-    if (link != null) {
-      if (clean.length == link.key.length) return link.value;
-      final inside = p.normalize(p.join(link.value, clean.substring(link.key.length + 1)));
-      return p.isWithin(link.value, inside) ? inside : null;
-    }
-    final candidate = p.normalize(p.join(root.path, clean));
-    return p.isWithin(root.path, candidate) ? candidate : null;
-  }
+  String? _local(String rel) => engine._placeOf(rel, root.path);
 
   String _localOf(SyncEntry e) =>
       _local(e.localRelPath ?? '') ?? (throw FileSystemException('This name cannot be used on this device'));
@@ -1089,13 +1221,17 @@ class _SyncRun {
       ..baseSize = e.isFile ? (e.localSize ?? e.remoteSize) : e.remoteSize;
   }
 
-  Future<({File file, String hash})> _download(SyncEntry e) => api.downloadToTemp(
+  Future<({File file, String hash})> _download(SyncEntry e) {
+    final tell = _progress();
+    return api.downloadToTemp(
+        onProgress: (got) => tell(got, e.remoteSize ?? 0),
         nodeId: e.nodeId!,
         tempDir: _tempIn(_linkOf(e.localRelPath ?? '')?.value ?? root.path),
         expectedHash: e.remoteHash,
         expectedSize: e.remoteSize,
         isCancelled: () => _stopped,
       );
+  }
 
   Future<void> _place(File temp, String path) async {
     await Directory(p.dirname(path)).create(recursive: true);
@@ -1117,7 +1253,12 @@ class _SyncRun {
   Future<void> _upload(SyncEntry e, {String? replace}) async {
     final path = _localOf(e);
     await _requireAsScanned(e, path);
+    final tell = _progress();
+    final clock = Stopwatch()..start();
     final node = await api.uploadFile(
+      onProgress: tell,
+      onSaved: (saved) => tell(saved, e.localSize ?? 0, saving: true),
+      shouldPause: () => engine._yieldNow || clock.elapsed > engine.uploadTurn,
       file: File(path),
       name: p.posix.basename(e.localRelPath!),
       parentId: await _remoteParent(e.localRelPath!),

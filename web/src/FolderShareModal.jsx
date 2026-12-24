@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
-import { XIcon, SendIcon, DownloadIcon, SyncIcon } from "./icons.jsx";
+import { XIcon, SendIcon, SyncIcon } from "./icons.jsx";
 
 export default function FolderShareModal({ folder, onOpenDrop, onClose }) {
-  const [tab, setTab] = useState("drop"); // "drop" | "use-key" | "download"
+  const [tab, setTab] = useState("drop"); // "drop" | "use-key"
   const [loading, setLoading] = useState(true);
   const [dropLink, setDropLink] = useState(null);
   const [allLinks, setAllLinks] = useState([]);
@@ -25,8 +25,6 @@ export default function FolderShareModal({ folder, onOpenDrop, onClose }) {
   // Copy state
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
-
-  const zipDownloadUrl = api.folderZipUrl(folder.id);
 
   const generateRandomKey = () => {
     setCode(String(Math.floor(1000 + Math.random() * 9000)));
@@ -232,26 +230,6 @@ export default function FolderShareModal({ folder, onOpenDrop, onClose }) {
               <SendIcon style={{ width: 15, height: 15 }} /> Send via Key
             </button>
           )}
-          <button
-            type="button"
-            className="ghost"
-            style={{
-              flex: 1,
-              padding: "12px 8px",
-              borderRadius: 0,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
-              fontSize: "0.86rem",
-              fontWeight: tab === "download" ? 600 : 400,
-              color: tab === "download" ? "var(--moon-deep)" : "var(--muted)",
-              borderBottom: tab === "download" ? "2px solid var(--moon-deep)" : "2px solid transparent",
-            }}
-            onClick={() => setTab("download")}
-          >
-            <DownloadIcon style={{ width: 15, height: 15 }} /> Zip Link
-          </button>
         </div>
 
         <div className="modal-body" style={{ minHeight: "auto", padding: "24px 20px", display: "block" }}>
@@ -284,40 +262,6 @@ export default function FolderShareModal({ folder, onOpenDrop, onClose }) {
                 </button>
               </div>
             </form>
-          ) : tab === "download" ? (
-            <div>
-              <p style={{ margin: "0 0 16px", fontSize: "0.95rem" }}>
-                Anyone with this link can download "{folder.name}" as a compressed zip file.
-              </p>
-              <div style={{ display: "flex", gap: 8 }}>
-                <input
-                  readOnly
-                  value={zipDownloadUrl}
-                  style={{
-                    flex: 1,
-                    padding: "10px 12px",
-                    borderRadius: "14px",
-                    border: "1px solid var(--line)",
-                    background: "var(--ink-2)",
-                    outline: "none",
-                    color: "var(--text)",
-                    fontFamily: "var(--mono)",
-                    fontSize: "0.85rem",
-                  }}
-                  onClick={(e) => e.target.select()}
-                />
-                <button
-                  className="btn btn-moon"
-                  onClick={() => {
-                    navigator.clipboard.writeText(zipDownloadUrl);
-                    setSuccess("✓ Download link copied!");
-                    setTimeout(() => setSuccess(""), 2000);
-                  }}
-                >
-                  Copy
-                </button>
-              </div>
-            </div>
           ) : (
             /* Drop Link / Small Key Tab */
             <div>

@@ -24,7 +24,7 @@ If `CHUNK_MB` or `PART_MAX_BYTES` is set, that value is used up to the limit. To
 
 ## Large videos
 
-A chunk is a raw slice of the file. TeleMoon joins the chunks when you stream or download, but a single chunk does not play in Telegram. So a large video is also cut into segments:
+A chunk is a raw slice of the file. TeleMoon joins the chunks when you stream or download, but a single chunk does not play in Telegram. (With `ENCRYPTION_KEY` set nothing plays inside Telegram, segments included; they play in TeleMoon and through links.) So a large video is also cut into segments:
 
 1. The original is stored in chunks, unchanged.
 2. A background worker downloads it, cuts it with ffmpeg at keyframes, and stores each piece as a normal Telegram video. It only re-encodes when the video cannot be copied into MP4.

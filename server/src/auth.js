@@ -192,13 +192,14 @@ function checkKeyRateLimit(keyId, bucket = "upload") {
   return { allowed: true };
 }
 
-export function rateLimitByIp({ name = "global", max = 60, windowMs = 60_000 } = {}) {
+/** `by` counts per something other than the address, which whoever is calling can make up. */
+export function rateLimitByIp({ name = "global", max = 60, windowMs = 60_000, by = null } = {}) {
   return (req, res, next) => {
     const rawIp =
       String(req.headers["x-forwarded-for"] || req.ip || req.socket?.remoteAddress || "unknown")
         .split(",")[0]
         .trim() || "unknown";
-    const bucketKey = `${name}:${rawIp}`;
+    const bucketKey = `${name}:${by ? by(req) : rawIp}`;
     const nowMs = Date.now();
     const cutoff = nowMs - windowMs;
     let hits = ipRateBuckets.get(bucketKey);
