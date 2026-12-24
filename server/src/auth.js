@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 import { cfg } from "./config.js";
 import { User, UploadSession } from "./db.js";
-import { findApiKeyByRawKey, sha256Hex, touchApiKeyLastUsed } from "./api-db.js";
+import { countKeyUse, findApiKeyByRawKey, sha256Hex, touchApiKeyLastUsed } from "./api-db.js";
 
 export function sign(user) {
   return jwt.sign(
@@ -251,7 +251,14 @@ export function authApiKey(requiredScope = null, { rateLimitBucket = "upload", s
         return res.status(401).json({ error: "Invalid or revoked API key" });
       }
 
-      if (requiredScope && !(apiKey.scopes || []).includes(requiredScope)) {
+      countKeyUse(apiKey.id, "requests");
+      res.on("finish", () => { if (res.statusCode >= 400) countKeyUse(apiKey.id, "errors_count"); });
+
+      const scopes = apiKey.scopes || [];
+      // A key that can make public links can already get at the content, so it may read too.
+      const allowed = !requiredScope || scopes.includes(requiredScope) ||
+        (requiredScope === "read" && scopes.includes("create_share"));
+      if (!allowed) {
         return res.status(403).json({ error: `API key missing required scope: ${requiredScope}` });
       }
 

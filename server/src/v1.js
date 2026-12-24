@@ -14,7 +14,7 @@ import {
 import {
   addDailyBytesUsed, countActiveSessionsForKey, createApiKey,
   createUploadSessionRecord, findApiKeyBlob, getDailyBytesUsed,
-  getReservedSessionBytesForKey, getUploadSession, getVideoJobByFileId, inferMime,
+  getKeyUsage, getReservedSessionBytesForKey, getUploadSession, getVideoJobByFileId, inferMime,
   isNodeInsideRoot, isVideoFile, listApiKeys, listUploadSessionParts,
   resolveFolderPathUnderRoot, revokeApiKey, sanitizeFileName, saveApiKeyBlob, sha256Hex,
   upsertUploadSessionPart,
@@ -45,6 +45,34 @@ export function buildShareUrl(req, shareId, filename) {
   const base = getPublicBaseUrl(req);
   const tail = filename ? `/${encodeURIComponent(filename)}` : "";
   return `${base}/api/share/${encodeURIComponent(shareId)}/content${tail}`;
+}
+
+/**
+ * A link as the API shows it. `postingUrl` never changes and always gives the file to post: for a video, the
+ * smaller copy made for social platforms once it is ready, otherwise the file itself.
+ */
+function formatShare(req, share, name, mime) {
+  if (!share) return null;
+  const url = buildShareUrl(req, share.id, name);
+  return {
+    id: share.id,
+    url,
+    postingUrl: isVideoFile(name, mime)
+      ? `${getPublicBaseUrl(req)}/api/share/${encodeURIComponent(share.id)}/posting/${encodeURIComponent(`${path.parse(name).name}.mp4`)}`
+      : url,
+    expiresAt: share.expires_at ?? null,
+  };
+}
+
+const shareById = async (id) => (id ? Share.findOne({ id, revoked_at: null }).lean() : null);
+
+/** Headers only carry plain text, so clients send names percent-encoded. */
+function decodeHeader(value) {
+  try {
+    return decodeURIComponent(String(value || ""));
+  } catch (_) {
+    return String(value || "");
+  }
 }
 
 function peerRefFromCid(channelId) {
@@ -120,6 +148,7 @@ export function strictCorsMiddleware(req, res, next) {
       "Access-Control-Allow-Headers",
       "Content-Type, Authorization, X-API-Key, X-Upload-Ticket, X-Part-SHA256, X-Part-Hash, Prefer"
     );
+    res.setHeader("Access-Control-Expose-Headers", "Retry-After");
     res.setHeader("Access-Control-Max-Age", "600");
   }
   if (req.method === "OPTIONS") return res.status(204).end();
@@ -638,6 +667,15 @@ v1.delete("/api-keys/:id", requireSessionAuth, async (req, res) => {
   }
 });
 
+v1.get("/api-keys/:id/usage", requireSessionAuth, async (req, res) => {
+  try {
+    if (!(await ApiKey.exists({ id: req.params.id, user_id: req.user.id }))) return bad(res, 404, "API key not found");
+    res.json(await getKeyUsage(req.params.id, req.query));
+  } catch (e) {
+    bad(res, 500, e.message);
+  }
+});
+
 v1.delete("/shares/:id", requireSessionAuth, async (req, res) => {
   const share = await Share.findOne({ id: req.params.id }).lean();
   const result = await revokeShare(req.params.id, req.user.id);
@@ -694,6 +732,40 @@ v1.get("/admin/host-check", requireAdmin, async (_req, res) => {
         workerConcurrency: cfg.workerConcurrency,
       },
     });
+  } catch (e) {
+    bad(res, 500, e.message);
+  }
+});
+
+/** What this key may do and how much is left today. Also the way to check that a key works. */
+v1.get("/v1/me", authApiKey(null, { rateLimitBucket: "read" }), async (req, res) => {
+  try {
+    const [used, reserved, channelId] = await Promise.all([
+      getDailyBytesUsed(req.apiKey.id),
+      getReservedSessionBytesForKey(req.apiKey.id),
+      getUserChannelId(req.apiUser.id),
+    ]);
+    res.json({
+      key: { name: req.apiKey.name, scopes: req.apiKey.scopes, rootFolderPath: req.apiKey.root_folder_path },
+      storage: { online: Boolean(tg.client), channelConnected: Boolean(channelId) },
+      limits: {
+        maxUploadBytes: cfg.maxUploadBytes,
+        directUploadMaxBytes: cfg.directUploadMaxBytes,
+        partSize: cfg.uploadPartBytes,
+        requestsPerMinute: cfg.apiKeyRateLimitRpm,
+        openSessions: cfg.apiKeyMaxConcurrentSessions,
+        bytesPerDay: cfg.apiKeyMaxBytesPerDay,
+        bytesLeftToday: Math.max(0, cfg.apiKeyMaxBytesPerDay - used - reserved),
+      },
+    });
+  } catch (e) {
+    bad(res, 500, e.message);
+  }
+});
+
+v1.get("/v1/usage", authApiKey(null, { rateLimitBucket: "read" }), async (req, res) => {
+  try {
+    res.json(await getKeyUsage(req.apiKey.id, req.query));
   } catch (e) {
     bad(res, 500, e.message);
   }
@@ -867,10 +939,7 @@ v1.get("/v1/upload-sessions/:id", authSessionStatusOrTicket, async (req, res) =>
         };
       }
       if (s.share_id) {
-        const sh = await Share.findOne({ id: s.share_id, revoked_at: null }).lean();
-        if (sh) {
-          share = { id: sh.id, url: buildShareUrl(req, sh.id, node?.name || s.name) };
-        }
+        share = formatShare(req, await shareById(s.share_id), node?.name || s.name, s.mime);
       }
       const job = await getVideoJobByFileId(s.file_id);
       processing = formatProcessingStatus(req, job);
@@ -1008,9 +1077,7 @@ v1.post("/v1/upload-sessions/:id/complete", authUploadTicket, async (req, res) =
   if (s.status === "completed") {
     const node = await getNode(s.file_id);
     const job = s.file_id ? await getVideoJobByFileId(s.file_id) : null;
-    const shareObj = s.share_id
-      ? { id: s.share_id, url: buildShareUrl(req, s.share_id, node?.name || s.name) }
-      : null;
+    const shareObj = formatShare(req, await shareById(s.share_id), node?.name || s.name, s.mime);
     return res.json({
       ok: true,
       file: node ? { id: node.id, name: node.name, size: node.size, mime: node.mime, sha256: node.hash } : null,
@@ -1065,9 +1132,7 @@ v1.post("/v1/upload-sessions/:id/complete", authUploadTicket, async (req, res) =
         mime: result.node.mime,
         sha256: result.serverHash,
       },
-      share: result.shareId
-        ? { id: result.shareId, url: buildShareUrl(req, result.shareId, result.node.name) }
-        : null,
+      share: formatShare(req, await shareById(result.shareId), result.node.name, result.node.mime),
       processing: formatProcessingStatus(req, result.videoJob),
     });
   } catch (e) {
@@ -1089,15 +1154,30 @@ v1.delete("/v1/upload-sessions/:id", authSessionStatusOrTicket, async (req, res)
    ========================================================================== */
 
 v1.post("/v1/upload", rejectBrowserCors, authApiKey("upload"), async (req, res) => {
-  const rawNameHeader = req.headers["x-file-name"] || req.headers["x-filename"] || "";
-  let decodedName = String(rawNameHeader);
-  try {
-    decodedName = decodeURIComponent(decodedName);
-  } catch (_) {}
-  const cleanName = sanitizeFileName(decodedName);
+  const cleanName = sanitizeFileName(decodeHeader(req.headers["x-file-name"] || req.headers["x-filename"]));
   if (!cleanName) {
     return bad(res, 400, "X-File-Name header is required");
   }
+
+  // Check every option before anything is stored: a refused request must not leave a file behind.
+  let shareExpiresInSec = null;
+  if (req.headers["x-share-expires-in"] !== undefined) {
+    const sec = Number(req.headers["x-share-expires-in"]);
+    if (!Number.isFinite(sec) || sec <= 0) {
+      return bad(res, 400, "X-Share-Expires-In must be a positive number of seconds");
+    }
+    shareExpiresInSec = Math.round(sec);
+  }
+  let callbackUrl = null;
+  try {
+    const rawCb = req.headers["x-callback-url"];
+    callbackUrl = rawCb ? validatePublicHttpUrl(String(rawCb), "X-Callback-Url") : null;
+  } catch (e) {
+    return bad(res, e.status || 400, e.message);
+  }
+  const rawPostingCopy = String(req.headers["x-generate-posting-copy"] ?? "");
+  const generatePostingCopy = ["1", "true"].includes(rawPostingCopy) ? true
+    : ["0", "false"].includes(rawPostingCopy) ? false : null;
 
   const declaredLen = req.headers["content-length"] ? Number(req.headers["content-length"]) : null;
   if (declaredLen !== null && Number.isFinite(declaredLen) && declaredLen > cfg.directUploadMaxBytes) {
@@ -1119,7 +1199,7 @@ v1.post("/v1/upload", rejectBrowserCors, authApiKey("upload"), async (req, res) 
     return bad(res, 400, e.message || "Owner has no Telegram storage channel linked");
   }
 
-  const rawFolderPath = req.headers["x-folder-path"] ? String(req.headers["x-folder-path"]) : "";
+  const rawFolderPath = decodeHeader(req.headers["x-folder-path"]);
   let folderId;
   try {
     folderId = await resolveFolderPathUnderRoot({
@@ -1228,24 +1308,6 @@ v1.post("/v1/upload", rejectBrowserCors, authApiKey("upload"), async (req, res) 
       }
     }
 
-    let shareExpiresInSec = null;
-    if (req.headers["x-share-expires-in"] !== undefined) {
-      const sec = Number(req.headers["x-share-expires-in"]);
-      if (!Number.isFinite(sec) || sec <= 0) {
-        return bad(res, 400, "X-Share-Expires-In must be a positive number of seconds");
-      }
-      shareExpiresInSec = Math.round(sec);
-    }
-    const rawCb = req.headers["x-callback-url"];
-    const callbackUrl = rawCb ? validatePublicHttpUrl(String(rawCb), "X-Callback-Url") : null;
-    const rawPostingCopy = req.headers["x-generate-posting-copy"];
-    const generatePostingCopy =
-      rawPostingCopy === "1" || rawPostingCopy === "true"
-        ? true
-        : rawPostingCopy === "0" || rawPostingCopy === "false"
-        ? false
-        : null;
-
     let shareId = null;
     if ((req.apiKey.scopes || []).includes("create_share")) {
       shareId = await createShare(node.id, {
@@ -1259,6 +1321,14 @@ v1.post("/v1/upload", rejectBrowserCors, authApiKey("upload"), async (req, res) 
       generatePostingCopy,
     });
     await addDailyBytesUsed(req.apiKey.id, received);
+    // Kept like a finished session, so that usage lists every upload of a key.
+    const t = now();
+    await createUploadSessionRecord({
+      id: uid(), api_key_id: req.apiKey.id, user_id: req.apiUser.id, folder_id: folderId,
+      name: node.name, size: received, mime, part_size: Math.max(received, 1), total_parts: 1, server_sha256: serverHash,
+      ticket_hash: sha256Hex(crypto.randomBytes(32)), ticket_expires_at: t, expires_at: t,
+      status: "completed", file_id: node.id, share_id: shareId, created_at: t, updated_at: t,
+    });
 
     res.status(201).json({
       ok: true,
@@ -1270,7 +1340,7 @@ v1.post("/v1/upload", rejectBrowserCors, authApiKey("upload"), async (req, res) 
         mime: node.mime,
         sha256: serverHash,
       },
-      share: shareId ? { id: shareId, url: buildShareUrl(req, shareId, node.name) } : null,
+      share: formatShare(req, await shareById(shareId), node.name, node.mime),
       processing: formatProcessingStatus(req, videoJob),
     });
   } catch (e) {
@@ -1286,7 +1356,7 @@ v1.post("/v1/upload", rejectBrowserCors, authApiKey("upload"), async (req, res) 
    V1 FILE & VIDEO PROCESSING MANAGEMENT (SCOPED TO KEY ROOT FOLDER)
    ========================================================================== */
 
-async function loadScopedV1File(req, res) {
+export async function loadScopedV1File(req, res) {
   const node = await getNode(req.params.id);
   if (!node || node.type !== "file" || node.deleted_at) {
     bad(res, 404, "File not found");
@@ -1311,7 +1381,10 @@ v1.get(["/v1/files", "/v1/folders"], authApiKey("upload", { rateLimitBucket: "re
       rootFolderId: req.apiKey.root_folder_id,
       folderPath: rawFolderPath,
       ownerId: req.apiUser.id,
+      create: false,
     });
+    // Looking must not make folders. One that nothing was uploaded to yet is simply empty.
+    if (!folderId) return res.json({ folderId: null, folderPath: rawFolderPath, folders: [], files: [] });
     const items = await Node.find({
       parent_id: folderId,
       owner_id: req.apiUser.id,
@@ -1353,9 +1426,7 @@ v1.get(["/v1/files", "/v1/folders"], authApiKey("upload", { rateLimitBucket: "re
           size: f.size,
           mime: f.mime,
           sha256: f.hash || null,
-          share: sh
-            ? { id: sh.id, url: buildShareUrl(req, sh.id, f.name), expiresAt: sh.expires_at ?? null }
-            : null,
+          share: formatShare(req, sh, f.name, f.mime),
           createdAt: f.created_at,
           updatedAt: f.updated_at,
         };
@@ -1392,13 +1463,7 @@ v1.get("/v1/files/:id", authApiKey("upload", { rateLimitBucket: "read" }), async
         createdAt: node.created_at,
         updatedAt: node.updated_at,
       },
-      share: share
-        ? {
-            id: share.id,
-            url: buildShareUrl(req, share.id, node.name),
-            expiresAt: share.expires_at ?? null,
-          }
-        : null,
+      share: formatShare(req, share, node.name, node.mime),
       processing: formatProcessingStatus(req, job),
     });
   } catch (e) {
@@ -1445,11 +1510,7 @@ v1.post("/v1/files/:id/share", authApiKey("create_share"), async (req, res) => {
     const shareDoc = await Share.findOne({ id: shareId }).lean();
     res.status(201).json({
       ok: true,
-      share: {
-        id: shareId,
-        url: buildShareUrl(req, shareId, node.name),
-        expiresAt: shareDoc?.expires_at ?? null,
-      },
+      share: formatShare(req, shareDoc, node.name, node.mime),
     });
   } catch (e) {
     bad(res, e.status || 500, e.message);

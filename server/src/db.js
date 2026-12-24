@@ -220,6 +220,11 @@ const apiKeyDailyUsageSchema = new mongoose.Schema({
   key_id: { type: String, required: true },
   day_utc: { type: String, required: true },
   bytes_uploaded: { type: Number, default: 0 },
+  files: { type: Number, default: 0 },
+  requests: { type: Number, default: 0 },
+  errors_count: { type: Number, default: 0 }, // requests answered with 4xx or 5xx
+  downloads: { type: Number, default: 0 }, // with the key
+  link_opens: { type: Number, default: 0 }, // through links the key made
   updated_at: { type: Number, required: true },
 });
 apiKeyDailyUsageSchema.index({ key_id: 1, day_utc: 1 }, { unique: true });

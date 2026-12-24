@@ -23,12 +23,12 @@ import {
   SyncJournal, Device, SseTicket, Share, DropLink, TgEntity, Setting, VideoJob,
 } from "./db.js";
 import {
-  sign, signMediaToken, auth, authMedia, isAdminUser, requireAdmin, verifySessionToken, rateLimitByIp,
+  sign, signMediaToken, auth, authMedia, isAdminUser, requireAdmin, verifySessionToken, rateLimitByIp, authApiKey,
 } from "./auth.js";
-import { inferMime, isVideoFile } from "./api-db.js";
+import { countKeyUse, getVideoJobByFileId, inferMime, isVideoFile } from "./api-db.js";
 import { completeUpload, createUpload, discardUpload, receivePart, uploadStatus } from "./uploads.js";
 import { maybeCreateVideoJob, resetVideoJob, sanitizeVideoError } from "./video-jobs.js";
-import { v1 } from "./v1.js";
+import { loadScopedV1File, v1 } from "./v1.js";
 import { addSSEClient, emitSyncChange } from "./sync.js";
 import {
   tg, streamRange, connectByLink, listDialogs, resolvePeer, normalizeChannelRef,
@@ -1542,10 +1542,41 @@ api.get(["/share/:id/content", "/share/:id/content/:filename"], async (req, res)
   if (!share) return bad(res, 404, "share link not found");
   if (share.pass_hash && !openedWithPassword(share, req.query.k)) return askSharePassword(req, res, share);
   const node = await getNode(share.file_id);
+  if (node && !node.deleted_at) countLinkOpen(req, share);
   if (node && !node.deleted_at && !share.created_by_key_id) {
     await record(node.owner_id, { label: "someone with the link" }, "link_opened", { node, once: true });
   }
   if (node?.type === "folder" && !node.deleted_at) return sendFolderZip(req, res, node, node.owner_id);
+  await serveNodeContent(req, res, node);
+});
+
+/**
+ * The same link, for posting: a video's smaller H.264 copy when there is one, otherwise the file itself. The
+ * address is known right after the upload, so apps can save it before the copy exists.
+ */
+api.get(["/share/:id/posting", "/share/:id/posting/:filename"], async (req, res) => {
+  setPublicShareHeaders(res);
+  const share = await getShare(req.params.id);
+  if (!share) return bad(res, 404, "share link not found");
+  if (share.pass_hash && !openedWithPassword(share, req.query.k)) return askSharePassword(req, res, share);
+  const node = await getNode(share.file_id);
+  if (node?.type !== "file" || node.deleted_at) return bad(res, 404, "file not found");
+  const job = await getVideoJobByFileId(node.id);
+  if (!job?.posting_copy?.file_id && ["queued", "probing", "splitting", "uploading"].includes(job?.status)) {
+    res.set({ "Retry-After": "60", "Cache-Control": "no-store" });
+    return bad(res, 503, "This video is still being prepared. Try again in a minute.", { code: "NOT_READY" });
+  }
+  countLinkOpen(req, share);
+  const copy = job?.posting_copy?.file_id ? await getNode(job.posting_copy.file_id) : null;
+  await serveNodeContent(req, res, copy && !copy.deleted_at ? copy : node);
+});
+
+/** Download with an API key, without making a public link. */
+api.get("/v1/files/:id/content", authApiKey("read", { rateLimitBucket: "read" }), async (req, res) => {
+  const node = await loadScopedV1File(req, res);
+  if (!node) return;
+  if (req.method === "GET") countKeyUse(req.apiKey.id, "downloads");
+  await record(node.owner_id, { label: `API key ${req.apiKey.name}` }, "download", { node, once: true });
   await serveNodeContent(req, res, node);
 });
 
@@ -1557,6 +1588,11 @@ function openedWithPassword(share, pass) {
   } catch (_) {
     return false;
   }
+}
+
+/** Players ask for a file in many pieces; only the first one counts. */
+function countLinkOpen(req, share) {
+  if (req.method === "GET" && /^(bytes=0-.*)?$/.test(req.headers.range || "")) countKeyUse(share.created_by_key_id, "link_opens");
 }
 
 function askSharePassword(req, res, share, wrong = false) {
