@@ -1,51 +1,137 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, token, savedUser } from "./api.js";
+import { api, token, savedUser, refreshMediaToken, clearMediaToken } from "./api.js";
 import Auth from "./Auth.jsx";
 import Connect from "./Connect.jsx";
 import Drive from "./Drive.jsx";
+import DropUpload from "./DropUpload.jsx";
 import { Crescent } from "./icons.jsx";
 
+function getDropCodeFromUrl() {
+  const path = window.location.pathname || "";
+  const match = path.match(/^\/(?:d|drop|u)\/([^/?#]+)/i);
+  if (match) return decodeURIComponent(match[1]);
+
+  const searchParams = new URLSearchParams(window.location.search || "");
+  const queryCode = searchParams.get("d") || searchParams.get("drop") || searchParams.get("code");
+  if (queryCode) return queryCode;
+
+  const hash = window.location.hash || "";
+  const hashMatch = hash.match(/^#\/?(?:d|drop|u)?\/?([^/?#]+)/i);
+  if (hashMatch && hashMatch[1] && !hashMatch[1].startsWith("access_token")) {
+    return decodeURIComponent(hashMatch[1]);
+  }
+  return null;
+}
+
 export default function App() {
+  const [dropCode, setDropCode] = useState(() => getDropCodeFromUrl());
   const [user, setUser] = useState(() => {
-    const u = savedUser.get();
-    return u?.handle ? u : null; // pre-handle sessions are stale
+    const u = token.get() ? savedUser.get() : null;
+    return u?.handle ? u : null;
   });
   const [status, setStatus] = useState(null);
   const [managing, setManaging] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(() => Boolean(token.get()));
+
+  useEffect(() => {
+    const onPop = () => setDropCode(getDropCodeFromUrl());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const openDrop = (code) => {
+    if (!code) return;
+    let clean = String(code).trim();
+    clean = clean.replace(/^https?:\/\/[^/]+/i, "");
+    clean = clean.replace(/^\/?#+\/?/, "");
+    clean = clean.replace(/^\/?(?:d|drop|u)\//i, "");
+    clean = clean.split(/[?#]/)[0].replace(/\/+$/, "").replace(/^#+/, "").trim();
+    if (!clean) return;
+    window.history.pushState(null, "", `/d/${encodeURIComponent(clean)}`);
+    setDropCode(clean);
+  };
+
+  const exitDrop = () => {
+    window.history.pushState(null, "", "/");
+    setDropCode(null);
+  };
 
   const refreshStatus = useCallback(
     () => api.status().then(setStatus).catch(() => setStatus({ telegram: "offline", error: "server unreachable" })),
     []
   );
-  useEffect(() => { if (user) refreshStatus(); }, [user, refreshStatus]);
 
-  const logout = () => {
+  const logout = useCallback(() => {
     api.logout().catch(() => {});
-    token.clear(); savedUser.clear(); setUser(null); setStatus(null);
-  };
-  useEffect(() => {
-    if (!user?.id) return;
-    api.me()
-      .then(({ user: fresh }) => {
-        token.clear(); // /auth/me rotates legacy Bearer sessions into a secure cookie
-        savedUser.set(fresh);
-        setUser(fresh);
-      })
-      .catch(logout);
-  }, [user?.id]);
+    clearMediaToken();
+    token.clear();
+    savedUser.clear();
+    setUser(null);
+    setStatus(null);
+    setManaging(false);
+  }, []);
 
-  if (!user) return <Auth onAuth={setUser} />;
+  // Validate and refresh existing session with server on initial boot
+  useEffect(() => {
+    const t = token.get();
+    if (!t) {
+      setCheckingSession(false);
+      return;
+    }
+    api.me()
+      .then((res) => {
+        if (res?.user) {
+          savedUser.set(res.user);
+          setUser(res.user);
+        }
+      })
+      .catch((err) => {
+        console.warn("[session] stored token invalid or expired:", err.message);
+        logout();
+      })
+      .finally(() => {
+        setCheckingSession(false);
+      });
+  }, [logout]);
+
+  useEffect(() => {
+    if (!user) return;
+    refreshStatus();
+    refreshMediaToken().catch(() => {});
+    const timer = setInterval(() => {
+      refreshMediaToken().catch(() => {});
+    }, 10 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [user, refreshStatus]);
+
+  if (dropCode) {
+    return <DropUpload code={dropCode} onExit={exitDrop} />;
+  }
+
+  if (checkingSession) {
+    return <div className="boot"><Crescent /></div>;
+  }
+
+  if (!user) return <Auth onAuth={setUser} onOpenDrop={openDrop} />;
   if (!status) return <div className="boot"><Crescent /></div>;
 
-  const canManageStorage = status.canManageStorage !== false;
-
-  if (status.telegram !== "connected" || (managing && canManageStorage))
+  const serverClientDown = !status.mode && !status.clientConnected && status.telegram !== "connected";
+  if (serverClientDown || !user.channel_id || managing)
     return (
       <Connect
         status={status}
-        canSkip={status.telegram === "connected"}
         user={user}
-        onDone={() => { setManaging(false); refreshStatus(); }}
+        canSkip={!!user.channel_id && (status.telegram === "connected" || !!status.mode || !!status.clientConnected)}
+        onDone={() => {
+          setManaging(false);
+          const u = savedUser.get();
+          if (u) setUser(u);
+          refreshStatus();
+        }}
+        onUserUpdate={(updated) => {
+          savedUser.set(updated);
+          setUser(updated);
+        }}
         onLogout={logout}
       />
     );
@@ -55,6 +141,7 @@ export default function App() {
       user={user}
       onLogout={logout}
       onStorage={() => setManaging(true)}
+      onOpenDrop={openDrop}
     />
   );
 }

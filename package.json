@@ -9,8 +9,9 @@
     "dev:server": "npm -w server run dev",
     "dev:web": "npm -w web run dev",
     "build": "npm -w web run build",
-    "test": "npm -w server test",
     "start": "npm -w server run start",
-    "login": "npm -w server run login"
+    "login": "npm -w server run login",
+    "test": "node server/test/sync.test.js && node server/test/auth.test.js && node server/test/telegram_linking.test.js && node server/test/telegram_connect.test.js && node server/test/droplink_and_organize.test.js && node server/test/api_v1.test.js && node server/test/security.test.js && node server/test/storage.test.js && node server/test/resilience.test.js && node server/test/smm_worker.test.js && node server/test/uploads.test.js && node server/test/sharing_security.test.js",
+    "test:app": "node server/test/app-server.js --run-app-tests"
   }
 }

@@ -4,30 +4,145 @@
 import telegram from "telegram";
 import sessionsMod from "telegram/sessions/index.js";
 import eventsMod from "telegram/events/index.js";
+import fsp from "node:fs/promises";
 import bigInt from "big-integer";
-import { cfg } from "./config.js";
+import { applyAccountTier, cfg } from "./config.js";
 import {
-  q, now, ensureInboxFolder, createFileNode, getStorage, getStorageByChannel,
-  activateStorage, getActiveStorage,
+  createFileNode, getSetting, setSetting,
+  saveTgEntity, getTgEntity, escapeRegex, User, Chunk, Node,
 } from "./db.js";
-import { hashPairingCode, normalizePairingCode } from "./pairing.js";
+import { encryptionOn, forgetKeys, openerFor, rememberKey, sealFile } from "./crypt.js";
+import { emitSyncChange } from "./sync.js";
 
 const { TelegramClient, Api } = telegram;
 const { StringSession } = sessionsMod;
-const { NewMessage } = eventsMod;
+const { NewMessage, Raw } = eventsMod;
 
 export const tg = {
   client: null,
-  ready: false, // Telegram client authenticated; users pair channels separately
+  channel: null, // resolved entity
+  ready: false,
   mode: null, // "bot" | "user"
-  botUsername: cfg.botUsername,
+  botUsername: null,
+  botId: null,
   error: null,
-  channels: new Map(), // storage id -> resolved Telegram entity
 };
 
 const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
 
-export async function initTelegram() {
+// Per-client in-memory cache of verified full Channel / Chat entities
+const verifiedByClient = new WeakMap();
+function getVerifiedMap(client) {
+  if (!client) return null;
+  let map = verifiedByClient.get(client);
+  if (!map) {
+    map = new Map();
+    verifiedByClient.set(client, map);
+  }
+  return map;
+}
+
+function cacheVerified(client, ent) {
+  if (!client || !ent || !ent.id) return;
+  if (ent.className !== "Channel" && ent.className !== "Chat") return;
+  const map = getVerifiedMap(client);
+  const cleanId = ent.id.toString().replace(/^-100/, "").replace(/^-/, "");
+  map.set(cleanId, ent);
+  if (ent.username) map.set(`@${ent.username.toLowerCase()}`, ent);
+}
+
+async function persistEntity(ent) {
+  if (!ent || !ent.id) return;
+  if (ent.className !== "Channel" && ent.className !== "Chat") return;
+  if (ent.min) return; // Min entities carry restricted hashes unusable as InputPeer
+  try {
+    await saveTgEntity({
+      id: ent.id.toString(),
+      accessHash: ent.accessHash?.toString?.() || null,
+      title: ent.title || null,
+      username: ent.username || null,
+      className: ent.className,
+    });
+  } catch (e) {
+    console.warn("[tg] saveTgEntity:", e.message);
+  }
+}
+
+/**
+ * Parse any Telegram channel/group reference (t.me/c/<id>/<msg>, topic links,
+ * t.me/+invite, public links, @username, or bare/-100 numeric IDs) into a canonical form.
+ */
+export function normalizeChannelRef(input) {
+  const raw = String(input || "").trim();
+  if (!raw) return { type: "empty", raw: "", ref: "" };
+
+  // Invite links: https://t.me/+HASH, https://t.me/joinchat/HASH, tg://join?invite=HASH, or +HASH
+  const invite = raw.match(
+    /(?:(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/(?:joinchat\/|\+)|tg:\/\/join\?invite=|^(?:\+|joinchat\/))([A-Za-z0-9_-]{8,})/i
+  );
+  if (invite) {
+    return { type: "invite", hash: invite[1], ref: raw };
+  }
+
+  // Private channel/supergroup links (including topic links):
+  // https://t.me/c/3836770302/35, https://t.me/c/3836770302/12/35, tg://privatepost?channel=3836770302&post=35
+  const cMatch =
+    raw.match(/(?:t\.me|telegram\.me|telegram\.dog)\/c\/(\d+)(?:\/\d+)*(?:[/?#]|$)/i) ||
+    raw.match(/tg:\/\/privatepost\?[^#]*\bchannel=(\d+)/i);
+  if (cMatch) {
+    const cleanId = cMatch[1];
+    return { type: "id", cleanId, ref: `-100${cleanId}` };
+  }
+
+  // Telegram Web URLs ending in #-1001234567 or #-1234567
+  const webHashMatch = raw.match(/#(-?100\d+|-\d+)$/);
+  if (webHashMatch) {
+    const idStr = webHashMatch[1];
+    if (/^-?100\d+$/.test(idStr)) {
+      const formatted = idStr.startsWith("-") ? idStr : `-${idStr}`;
+      return { type: "id", cleanId: formatted.slice(4), ref: formatted };
+    }
+    return { type: "id", cleanId: idStr.slice(1), ref: idStr };
+  }
+
+  // Public channel/group links: https://t.me/username or https://t.me/s/username or https://t.me/username/123
+  const pubMatch = raw.match(
+    /(?:t\.me|telegram\.me|telegram\.dog)\/(?:s\/)?([A-Za-z]\w{3,})(?:\/\d+)?(?:[/?#]|$)/i
+  );
+  if (
+    pubMatch &&
+    !["joinchat", "c", "addstickers", "addemoji", "share", "iv", "proxy"].includes(pubMatch[1].toLowerCase())
+  ) {
+    return { type: "username", username: pubMatch[1], ref: `@${pubMatch[1]}` };
+  }
+
+  // Direct numeric IDs
+  if (/^-?100\d+$/.test(raw)) {
+    const formatted = raw.startsWith("-") ? raw : `-${raw}`;
+    return { type: "id", cleanId: formatted.slice(4), ref: formatted };
+  }
+  if (/^-\d+$/.test(raw)) {
+    return { type: "id", cleanId: raw.slice(1), ref: raw };
+  }
+  if (/^\d{10,}$/.test(raw)) {
+    return { type: "id", cleanId: raw, ref: `-100${raw}` };
+  }
+  if (/^\d{5,9}$/.test(raw)) {
+    return { type: "id", cleanId: raw, ref: `-${raw}` };
+  }
+
+  // Username: @name or clean username
+  if (raw.startsWith("@") && /^@[A-Za-z]\w{3,32}$/.test(raw)) {
+    return { type: "username", username: raw.slice(1), ref: raw };
+  }
+  if (/^[A-Za-z]\w{3,32}$/.test(raw)) {
+    return { type: "username", username: raw, ref: `@${raw}` };
+  }
+
+  return { type: "other", ref: raw };
+}
+
+export async function initTelegram({ enableIndexer = true } = {}) {
   if (!cfg.apiId || !cfg.apiHash || (!cfg.botToken && !cfg.session)) {
     tg.error = "Telegram not configured (TG_API_ID / TG_API_HASH / TG_BOT_TOKEN or TG_SESSION)";
     console.warn(`[tg] ${tg.error} — API is up, storage is disabled.`);
@@ -35,22 +150,11 @@ export async function initTelegram() {
   }
 
   const client = new TelegramClient(
-    new sessionsMod.StoreSession(cfg.dataDir),
+    new StringSession(cfg.session || ""),
     cfg.apiId,
     cfg.apiHash,
     { connectionRetries: 5 }
   );
-
-  await client.session.load();
-
-  // Load the env session string if we have a fresh StoreSession
-  if (cfg.session && !client.session.authKey) {
-    const temp = new StringSession(cfg.session);
-    await temp.load();
-    client.session.setDC(temp.dcId, temp.serverAddress, temp.port);
-    client.session.authKey = temp.authKey;
-  }
-
 
   if (cfg.botToken) {
     await client.start({ botAuthToken: cfg.botToken });
@@ -59,206 +163,693 @@ export async function initTelegram() {
     await client.connect(); // pre-generated user session (see scripts/login.js)
     tg.mode = "user";
   }
+
+  // Learn the account's message-size limit before anything can start an upload.
+  let premium = false;
+  try {
+    const me = await client.getMe();
+    if (me?.username) tg.botUsername = me.username;
+    if (me?.id) tg.botId = String(me.id);
+    premium = tg.mode === "user" && Boolean(me?.premium);
+  } catch (e) {
+    console.warn("[tg] could not read account details; assuming the 2 GB limit:", e.message);
+  }
+  const limits = applyAccountTier({ premium });
+  console.log(`[tg] ${premium ? "Premium" : "standard"} account: up to ${Math.round(limits.chunkBytes / 1048576)} MB per message`);
   tg.client = client;
-  tg.ready = true;
-  tg.error = null;
-  const exportSession = new StringSession("");
-  exportSession.setDC(client.session.dcId, client.session.serverAddress, client.session.port);
-  exportSession.authKey = client.session.authKey;
 
   console.log(
-    `[tg] connected (${tg.mode}). Tip: set TG_SESSION to reuse this session:\n` +
-      `TG_SESSION=${exportSession.save()}`
+    `[tg] connected (${tg.mode}${tg.botUsername ? ` @${tg.botUsername}` : ""}).`
   );
 
-  // One handler completes channel pairing and indexes documents posted
-  // directly into any channel paired with this deployment.
-  client.addEventHandler(handleChannelPost, new NewMessage({}));
-  console.log(`[tg] ready for per-user channel pairing`);
-  drainDeletionQueue().catch((error) => console.warn("[tg] deletion queue:", error.message));
-}
+  // Persist entities seen in raw updates (covers service events such as adding the bot/account to a group)
+  client.addEventHandler((update) => {
+    if (update?._entities?.size) {
+      for (const ent of update._entities.values()) {
+        if (ent && (ent.className === "Channel" || ent.className === "Chat") && ent.id && !ent.min) {
+          cacheVerified(client, ent);
+          persistEntity(ent);
+        }
+      }
+    }
+  }, new Raw({}));
 
-export const telegramChannelId = (entityOrId) => {
-  const source = entityOrId && entityOrId.id !== undefined ? entityOrId.id : entityOrId;
-  const raw = String(source?.toString?.() ?? source);
-  return raw.startsWith("-100") ? raw : `-100${raw.replace(/^-/, "")}`;
-};
-
-async function channelForStorage(storageId) {
-  if (!tg.ready || !tg.client) throw err(tg.error || "Telegram offline", 503);
-  if (tg.channels.has(storageId)) return tg.channels.get(storageId);
-  const storage = getStorage(storageId);
-  if (!storage) throw err("Telegram storage connection not found", 502);
-  const entity = await tg.client.getEntity(bigInt(storage.telegram_channel_id));
-  if (entity.className !== "Channel") throw err("paired Telegram destination is not a channel", 502);
-  if (entity.title && entity.title !== storage.channel_title) {
-    q(`UPDATE storage_connections SET channel_title=? WHERE id=?`).run(entity.title, storage.id);
+  // One handler covers both jobs: while no channel is linked it echoes ids
+  // (bot-mode setup aid); once linked it indexes foreign document posts (server only).
+  if (enableIndexer) {
+    client.addEventHandler(onChannelPost, new NewMessage({}));
+    if (tg.mode === "bot") {
+      const { onLinkUpdate } = await import("./telegram-link.js");
+      client.addEventHandler(onLinkUpdate, new Raw({}));
+    }
   }
-  tg.channels.set(storageId, entity);
-  return entity;
+
+  // Channel: DB setting (linked from the UI) wins; TG_CHANNEL_ID is a seed; fallback to linked users' channels.
+  const userChannelIds = await User.distinct("channel_id", { channel_id: { $nin: [null, ""] } }).catch(() => []);
+  const candidates = [await getSetting("channel"), cfg.channel, ...userChannelIds].filter(Boolean);
+  const saved = candidates[0];
+  if (!saved) {
+    tg.error = "no storage linked yet — paste a channel link in the app";
+    console.log(`[tg] ${tg.error}`);
+    return;
+  }
+
+  let linked = false;
+  let lastBootErr = null;
+  for (const candidate of [...new Set(candidates)]) {
+    try {
+      const { title } = await setChannel(candidate);
+      console.log(`[tg] storage channel: "${title}"`);
+      linked = true;
+      break;
+    } catch (e) {
+      lastBootErr = e;
+    }
+  }
+  if (!linked && lastBootErr) {
+    tg.error = `stored channel unreachable: ${lastBootErr.message}`;
+    console.warn(`[tg] ${tg.error}`);
+  }
 }
 
-export async function connectByLink(raw) {
+/** Hydrate InputPeerChannel / InputPeerChat to full Channel / Chat entity when needed. */
+async function hydrateEntity(ent) {
+  if (!ent || !tg.client) return ent;
+  if (ent.className === "InputPeerChannel" || ent.className === "InputPeerChat") {
+    return await tg.client.getEntity(ent);
+  }
+  return ent;
+}
+
+/** Point storage at a channel/supergroup. Only updates global default when `updateDefault` is true. */
+export async function setChannel(refOrEntity, { updateDefault = true } = {}) {
+  if (!tg.client) throw err("Telegram offline", 503);
+  let ent = refOrEntity;
+  if (typeof ent !== "object" || !ent?.className) {
+    ent = await resolvePeer(ent, { requireFullEntity: true });
+  } else {
+    ent = await hydrateEntity(ent);
+  }
+
+  if (!ent || (ent.className !== "Channel" && ent.className !== "Chat")) {
+    if (ent?.className?.includes("Forbidden")) {
+      throw err("TeleMoon cannot access this channel — it was kicked or access is forbidden", 403);
+    }
+    throw err("TeleMoon needs a channel or group — private user chats aren't supported", 400);
+  }
+
+  const isChannel = ent.className === "Channel";
+  const formattedId = isChannel ? `-100${ent.id.toString()}` : `-${ent.id.toString()}`;
+  cacheVerified(tg.client, ent);
+  await persistEntity(ent);
+  if (updateDefault) {
+    tg.channel = ent;
+    tg.ready = true;
+    tg.error = null;
+    await setSetting("channel", formattedId);
+  }
+  return { id: formattedId, title: ent.title || "Untitled" };
+}
+
+/** Accepts t.me/+HASH invite links, t.me/c/... channel links, t.me/name, @name, or IDs. */
+export async function connectByLink(link, { updateDefault = true } = {}) {
   if (!tg.client) throw err(tg.error || "Telegram offline", 503);
-  if (/^https?:\/\/(t\.me|telegram\.me)\/\+/.test(raw)) {
-    if (tg.mode === "bot")
+  const raw = String(link || "").trim();
+  if (!raw) throw err("Please enter a channel link, @username, or chat ID", 400);
+
+  const parsed = normalizeChannelRef(raw);
+
+  if (parsed.type === "invite") {
+    if (tg.mode === "bot") {
       throw err(
-        "bot mode cannot join via invite link — add the bot to the channel as admin manually, then provide the channel @name or -100... id"
+        "Telegram bots cannot follow invite links. Please add your bot to the channel/group as an Administrator, then enter the channel's https://t.me/c/... link, @username, or ID (-100...)",
+        400
       );
-    const invite = raw.match(/\+([A-Za-z0-9_-]+)/);
-    if (!invite) throw err("invalid invite link");
-    const hash = invite[1];
+    }
+    const hash = parsed.hash;
     try {
       const upd = await tg.client.invoke(new Api.messages.ImportChatInvite({ hash }));
-      return upd.chats?.[0]; // return channel entity
+      const chat = upd.chats?.[0];
+      if (chat) return await setChannel(chat, { updateDefault });
     } catch (e) {
-      if (/ALREADY_PARTICIPANT/.test(e.errorMessage || e.message || "")) {
-        const info = await tg.client.invoke(new Api.messages.CheckChatInvite({ hash }));
-        if (info.chat) return info.chat;
+      const errMsg = e.errorMessage || e.message || "";
+      if (/ALREADY_PARTICIPANT/.test(errMsg)) {
+        try {
+          const info = await tg.client.invoke(new Api.messages.CheckChatInvite({ hash }));
+          if (info?.chat) return await setChannel(info.chat, { updateDefault });
+        } catch (_) {}
+        throw err(
+          "You are already a participant in this chat. Please select it from your channels list below or enter its t.me/c/... link or ID.",
+          400
+        );
       }
-      if (/INVITE_HASH/.test(e.errorMessage || "")) throw err("that invite link is invalid or expired");
-      throw e;
+      if (/INVITE_HASH/.test(errMsg)) {
+        throw err("That Telegram invite link is invalid or has expired.", 400);
+      }
+      if (/CHANNELS_TOO_MUCH/.test(errMsg)) {
+        throw err("Your Telegram account is in too many channels or groups. Please leave some before joining new ones.", 400);
+      }
+      if (/USERS_TOO_MUCH/.test(errMsg)) {
+        throw err("This Telegram channel or group has reached its maximum member limit.", 400);
+      }
+      if (/INVITE_REQUEST_SENT/.test(errMsg)) {
+        throw err("A request to join this channel was sent. Please approve it in Telegram, then connect again.", 400);
+      }
+      throw err(errMsg || "Failed to join Telegram channel via invite link", 400);
     }
   }
 
-  const pvtMsg = raw.match(/(?:t\.me|telegram\.me)\/c\/(\d+)\//);
-  if (pvtMsg) {
-    return await tg.client.getEntity(bigInt("-100" + pvtMsg[1]));
+  if (parsed.type === "id" || parsed.type === "username") {
+    return await setChannel(parsed.ref, { updateDefault });
   }
 
-  const uname = raw.match(/(?:t\.me|telegram\.me)\/([A-Za-z]\w{3,})\/?$/)?.[1];
-  try {
-    const entity = await tg.client.getEntity(uname ? `@${uname}` : raw);
-    return entity;
-  } catch (e) {
-    if (e.message && e.message.includes("Could not find the input entity")) {
-      throw err("Telegram doesn't recognize this channel. If you just added the bot, please forward any message from the channel to the bot so it can register it, then try again.");
-    }
-    throw e;
-  }
+  return await setChannel(raw, { updateDefault });
 }
 
+/** Channels & groups this account has accessed (user session only). */
 export async function listDialogs() {
   if (!tg.client) throw err(tg.error || "Telegram offline", 503);
   if (tg.mode === "bot")
-    throw err("browsing your chats needs a user session (npm run login) — bots can't list dialogs");
-  const dialogs = await tg.client.getDialogs({ limit: 200 });
-  return dialogs
-    .filter((d) => d.entity?.className === "Channel")
-    .map((d) => ({
-      id: `-100${d.entity.id.toString()}`,
-      title: d.entity.title,
-      username: d.entity.username || null,
-      group: !!d.entity.megagroup,
-    }));
+    throw err("browsing your chats needs a user session (npm run login) — bots can't list dialogs", 400);
+
+  const seen = new Set();
+  const result = [];
+  for (const params of [{ limit: 200 }, { limit: 200, archived: true }]) {
+    const dialogs = await tg.client.getDialogs(params).catch((e) => {
+      if (params.archived) return [];
+      throw e;
+    });
+    for (const d of dialogs) {
+      if (d.entity?.className !== "Channel" && d.entity?.className !== "Chat") continue;
+      const isChannel = d.entity.className === "Channel";
+      const id = isChannel ? `-100${d.entity.id.toString()}` : `-${d.entity.id.toString()}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      result.push({
+        id,
+        title: d.entity.title || "Untitled Chat",
+        username: d.entity.username || null,
+        group: isChannel ? !!d.entity.megagroup : true,
+        current: !!tg.channel && d.entity.id.toString() === tg.channel.id?.toString(),
+      });
+    }
+  }
+  return result;
 }
 
-export async function handleChannelPost(ev) {
+async function searchDialogsForPeer(parsed) {
+  if (tg.mode === "bot" || typeof tg.client.getDialogs !== "function") return null;
+  const cleanT = parsed.cleanId || "";
+  const matchUname = parsed.username ? parsed.username.toLowerCase() : null;
+  for (const params of [{}, { archived: true }]) {
+    try {
+      const dialogs = await tg.client.getDialogs(params);
+      const found = dialogs.find((d) => {
+        if (!d?.entity) return false;
+        if (d.entity.className !== "Channel" && d.entity.className !== "Chat") return false;
+        const eid = d.entity.id?.toString();
+        const did = d.id?.toString();
+        const uname = d.entity.username?.toLowerCase();
+        if (
+          cleanT &&
+          (eid === cleanT || did === cleanT || did === `-100${cleanT}` || did === `-${cleanT}`)
+        ) {
+          return true;
+        }
+        if (matchUname && uname && uname === matchUname) return true;
+        return false;
+      });
+      if (found?.entity) return found.entity;
+    } catch (_) {}
+  }
+  return null;
+}
+
+/** Resolve a string, bigInt, or entity into a verified Telegram Peer / Entity. */
+export async function resolvePeer(refOrEntity, { requireFullEntity = false } = {}) {
+  if (!tg.client) throw err("Telegram offline", 503);
+  if (!refOrEntity) {
+    if (tg.channel) return tg.channel;
+    throw err("No channel or group connected", 400);
+  }
+
+  if (typeof refOrEntity === "object" && refOrEntity.className) {
+    const resolved = requireFullEntity ? await hydrateEntity(refOrEntity) : refOrEntity;
+    if (resolved?.id && (resolved.className === "Channel" || resolved.className === "Chat")) {
+      cacheVerified(tg.client, resolved);
+      await persistEntity(resolved);
+    }
+    return resolved;
+  }
+
+  const parsed = normalizeChannelRef(refOrEntity);
+  if (parsed.type === "empty") {
+    throw err("Please enter a channel link, @username, or chat ID", 400);
+  }
+  if (parsed.type === "invite") {
+    throw err("Please use /tg/connect for invite links", 400);
+  }
+  if (parsed.type === "other") {
+    throw err(`Invalid Telegram channel link or ID: "${parsed.ref}"`, 400);
+  }
+
+  const cleanR = parsed.cleanId || "";
+  const matchUname = parsed.username ? parsed.username.toLowerCase() : null;
+
+  // 1. Fast match against current channel or verified cache on this client
+  if (tg.channel) {
+    const chanIdStr = tg.channel.id?.toString().replace(/^-100/, "").replace(/^-/, "");
+    const chanUname = tg.channel.username?.toLowerCase();
+    if ((cleanR && cleanR === chanIdStr) || (matchUname && chanUname && matchUname === chanUname)) {
+      return tg.channel;
+    }
+  }
+
+  const verifiedMap = getVerifiedMap(tg.client);
+  if (verifiedMap) {
+    const cached =
+      (cleanR && verifiedMap.get(cleanR)) ||
+      (matchUname && verifiedMap.get(`@${matchUname}`));
+    if (cached) return cached;
+  }
+
+  // 2. Check persistent MongoDB cache (and verify/hydrate via getEntity so stale accessHashes fall through cleanly)
   try {
-    const m = ev.message;
-    const cid = m?.peerId?.channelId;
-    if (!cid) return;
-    const channelId = telegramChannelId(cid);
+    const savedEntity = (cleanR && (await getTgEntity(cleanR))) || (await getTgEntity(parsed.ref));
+    if (savedEntity) {
+      let candidatePeer = null;
+      if (savedEntity.class_name === "Channel" && savedEntity.access_hash) {
+        candidatePeer = new Api.InputPeerChannel({
+          channelId: bigInt(savedEntity.id),
+          accessHash: bigInt(savedEntity.access_hash),
+        });
+      } else if (savedEntity.class_name === "Chat") {
+        candidatePeer = new Api.InputPeerChat({
+          chatId: bigInt(savedEntity.id),
+        });
+      }
+      if (candidatePeer) {
+        try {
+          const liveEnt = await tg.client.getEntity(candidatePeer);
+          if (liveEnt && (liveEnt.className === "Channel" || liveEnt.className === "Chat")) {
+            cacheVerified(tg.client, liveEnt);
+            await persistEntity(liveEnt);
+            return liveEnt;
+          }
+        } catch (dbVerifyErr) {
+          console.warn("[tg] cached entity verification fell through:", dbVerifyErr.message);
+        }
+      }
+    }
+  } catch (dbErr) {
+    console.warn("[tg] entity lookup warning:", dbErr.message);
+  }
 
-    const storage = getStorageByChannel(channelId);
-    if (!storage) return;
-    const doc = m.media?.document;
-    if (!doc) return; // photos/stickers ignored — send as "File" to index
-    if ((m.message || "").startsWith("tm1;")) return; // our own upload part
+  // 3. Direct GramJS getEntity lookup
+  const targetId = parsed.ref;
+  const candidateTargets = [];
+  if (parsed.type === "id") {
+    candidateTargets.push(bigInt(targetId));
+    // If targetId was "-<id>" (legacy chat format) also try supergroup "-100<id>"
+    if (!targetId.startsWith("-100") && cleanR) {
+      candidateTargets.push(bigInt(`-100${cleanR}`));
+    }
+  } else {
+    candidateTargets.push(targetId);
+  }
 
+  let lastErr = null;
+  for (const cand of candidateTargets) {
+    try {
+      const ent = await tg.client.getEntity(cand);
+      if (ent && ent.id) {
+        if (ent.className === "Channel" || ent.className === "Chat") {
+          cacheVerified(tg.client, ent);
+          await persistEntity(ent);
+          return ent;
+        }
+        if (!requireFullEntity && (ent.className === "InputPeerChannel" || ent.className === "InputPeerChat")) {
+          return ent;
+        }
+        if (requireFullEntity && (ent.className === "InputPeerChannel" || ent.className === "InputPeerChat")) {
+          const full = await hydrateEntity(ent);
+          if (full && (full.className === "Channel" || full.className === "Chat")) {
+            cacheVerified(tg.client, full);
+            await persistEntity(full);
+            return full;
+          }
+        }
+        // Only treat User entity as error (private user chats aren't storage channels)
+        if (ent.className === "User" || ent.className === "InputPeerUser" || ent.className === "ChannelForbidden" || ent.className === "ChatForbidden") {
+          return ent;
+        }
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+
+  // 4. User-mode dialog scan (checks active AND archived folders with no 150-chat limit)
+  const dialogEntity = await searchDialogsForPeer(parsed);
+  if (dialogEntity) {
+    cacheVerified(tg.client, dialogEntity);
+    await persistEntity(dialogEntity);
+    return dialogEntity;
+  }
+
+  // 5. Try getInputEntity + direct channels.GetChannels with accessHash=0 fallback
+  for (const cand of candidateTargets) {
+    try {
+      const inputPeer = await tg.client.getInputEntity(cand);
+      if (inputPeer && (inputPeer.className === "InputPeerChannel" || inputPeer.className === "InputPeerChat")) {
+        try {
+          const full = await hydrateEntity(inputPeer);
+          if (full && (full.className === "Channel" || full.className === "Chat")) {
+            cacheVerified(tg.client, full);
+            await persistEntity(full);
+            return full;
+          }
+        } catch (_) {}
+        if (!requireFullEntity) return inputPeer;
+      }
+    } catch (e) {
+      if (!lastErr) lastErr = e;
+    }
+  }
+
+  if (parsed.type === "id" && cleanR) {
+    try {
+      const resCh = await tg.client.invoke(
+        new Api.channels.GetChannels({
+          id: [new Api.InputChannel({ channelId: bigInt(cleanR), accessHash: bigInt(0) })],
+        })
+      );
+      const ent = resCh?.chats?.find((c) => c?.id?.toString() === cleanR);
+      if (ent && (ent.className === "Channel" || ent.className === "Chat")) {
+        cacheVerified(tg.client, ent);
+        await persistEntity(ent);
+        return ent;
+      }
+    } catch (e) {
+      if (!lastErr) lastErr = e;
+    }
+  }
+
+  // 6. Accurate error reporting (never silently switch to another channel or fabricate peers)
+  const msg = lastErr?.errorMessage || lastErr?.message || "";
+  if (/USERNAME_NOT_OCCUPIED|USERNAME_INVALID/i.test(msg)) {
+    throw err(`The Telegram channel or group "${targetId}" does not exist. Please check for typos.`, 404);
+  }
+  if (/CHAT_ADMIN_REQUIRED|CHAT_WRITE_FORBIDDEN|CHANNEL_PRIVATE/i.test(msg)) {
+    throw err("TeleMoon does not have permission to access this Telegram channel/group.", 403);
+  }
+  if (tg.mode === "bot") {
+    if (cfg.botToken && parsed.type === "id") {
+      try {
+        const botRes = await fetch(
+          `https://api.telegram.org/bot${cfg.botToken}/getChat?chat_id=${encodeURIComponent(targetId)}`,
+          { signal: AbortSignal.timeout(4000) }
+        );
+        const botData = await botRes.json().catch(() => null);
+        if (botData?.ok && botData?.result?.title) {
+          throw err(
+            `Found group "${botData.result.title}", but @${tg.botUsername || "the bot"} needs a fresh message in that group to obtain its MTProto access key. Send any message in "${botData.result.title}" right now and click Connect again.`,
+            400
+          );
+        }
+        if (botData && !botData.ok) {
+          throw err(
+            `@${tg.botUsername || "Your bot"} is not in group ${targetId} (${botData.description || "chat not found"}). Add @${tg.botUsername || "the bot"} as an Administrator first.`,
+            400
+          );
+        }
+      } catch (botProbeErr) {
+        if (botProbeErr?.status === 400) throw botProbeErr;
+      }
+    }
+    throw err(
+      `TeleMoon could not access group ${targetId}. Make sure @${tg.botUsername || "your bot"} is added to the group as an Administrator, send any message in the group, then try again.`,
+      400
+    );
+  }
+  if (parsed.type === "id") {
+    throw err(
+      `TeleMoon could not access private group ${targetId}. Make sure the connected Telegram account is a member of this group (a t.me/c/ link doesn't join automatically — paste a https://t.me/+... invite link instead, or add the account to the group first).`,
+      400
+    );
+  }
+  throw err(
+    "TeleMoon could not find or access this Telegram channel. Make sure your account is a member or admin of the channel and check the link/ID.",
+    400
+  );
+}
+
+/**
+ * Puts a file someone posted in the channel into the drive (only where it is, nothing is downloaded).
+ * Resolves to true when it was new; TeleMoon's own messages and files already in the drive are left alone.
+ */
+export async function indexPost(m, { cleanCid, channelId, ownerId, parentId = "root" }) {
+  const doc = m.media?.document;
+  const photo = m.media?.photo;
+  if (!doc && !photo) return false;
+  if ((m.message || "").startsWith("tm1;")) return false;
+  if (doc?.attributes?.some((a) => a.className === "DocumentAttributeSticker")) return false;
+
+  let name;
+  let size = 0;
+  let mime = null;
+
+  if (doc) {
     const fnAttr = doc.attributes?.find(
       (a) => a.className === "DocumentAttributeFilename"
     );
-    const name = String(fnAttr?.fileName || `telegram_${m.id}`)
-      .trim()
-      .replace(/[/\\\0]/g, "-")
-      .slice(0, 255) || `telegram_${m.id}`;
-    const size = Number(doc.size?.toString?.() ?? doc.size);
-    const inbox = ensureInboxFolder(storage.user_id, storage.id);
-    const node = createFileNode({
-      parentId: inbox.id,
+    name = fnAttr?.fileName;
+    if (!name) {
+      const audioAttr = doc.attributes?.find(
+        (a) => a.className === "DocumentAttributeAudio"
+      );
+      if (audioAttr?.title) {
+        name = `${audioAttr.performer ? audioAttr.performer + " - " : ""}${audioAttr.title}`;
+        const ext = doc.mimeType?.includes("ogg") ? ".ogg" : doc.mimeType?.includes("mp3") ? ".mp3" : ".m4a";
+        if (!name.endsWith(ext)) name += ext;
+      } else if (doc.attributes?.some((a) => a.className === "DocumentAttributeVideo")) {
+        name = `video_${m.id}.mp4`;
+      } else {
+        const ext = doc.mimeType ? `.${doc.mimeType.split("/")[1] || "bin"}` : "";
+        name = `telegram_${m.id}${ext}`;
+      }
+    }
+    size = Number(doc.size?.toString?.() ?? doc.size);
+    mime = doc.mimeType || null;
+  } else if (photo) {
+    const sizes = photo.sizes || [];
+    const large = sizes[sizes.length - 1];
+    size = Number(large?.size || Math.max(0, ...(large?.sizes || [])) || (large?.w && large?.h ? Math.round(large.w * large.h * 0.3) : 100000));
+    mime = "image/jpeg";
+    const caption = (m.message || "").trim().slice(0, 40).replace(/[/\\]/g, "-");
+    name = caption ? `${caption}_${m.id}.jpg` : `photo_${m.id}.jpg`;
+  }
+
+  name = String(name || `telegram_${m.id}`).replace(/[/\\]/g, "-").trim() || `telegram_${m.id}`;
+  if (!size || isNaN(size)) return false;
+
+  const telegramPostKey = `${cleanCid}:${m.id}`;
+  if (await Node.exists({ telegram_post_key: telegramPostKey })) return false;
+  // Older versions did not write that key down, but the message is in the chunk map.
+  if (await Chunk.exists({ msg_id: m.id, channel_id: { $in: [channelId, cleanCid, `-100${cleanCid}`, `-${cleanCid}`] } })) return false;
+  try {
+    const { node } = await createFileNode({
+      parentId,
       name,
       size,
-      mime: doc.mimeType || null,
-      ownerId: storage.user_id,
-      storageId: storage.id,
-      parts: [{ msg_id: m.id, size, storage_id: storage.id }],
+      mime,
+      ownerId,
+      parts: [{ msg_id: m.id, size, channel_id: channelId }],
+      telegramPostKey,
     });
-    console.log(`[indexer] +${node.name} (${size} B) from channel post ${m.id}`);
+    console.log(`[indexer] +${node?.name || name} (${size} B) from post ${m.id} (owner: ${ownerId || "system"})`);
+    return true;
+  } catch (dupErr) {
+    if (dupErr?.code === 11000) return false; // the same post arrived twice at once
+    throw dupErr;
+  }
+}
+
+async function onChannelPost(ev) {
+  try {
+    const m = ev.message;
+    const cid = m?.peerId?.channelId || m?.peerId?.chatId;
+    if (!cid) return;
+
+    const chat = ev.chat || m?.chat || (await ev.getChat?.().catch(() => null));
+    if (chat) {
+      cacheVerified(tg.client, chat);
+      await persistEntity(chat);
+    }
+
+    const cidStr = cid.toString();
+    const cleanCid = cidStr.replace(/^-100/, "").replace(/^-/, "");
+
+    let matched = false;
+    if (tg.channel) {
+      const activeClean = tg.channel.id?.toString().replace(/^-100/, "").replace(/^-/, "");
+      if (cleanCid === activeClean) matched = true;
+    }
+
+    const escapedCid = escapeRegex(cleanCid);
+    const user = await User.findOne({
+      $or: [
+        { channel_id: `-100${cleanCid}` },
+        { channel_id: `-${cleanCid}` },
+        { channel_id: cleanCid },
+        { channel_id: new RegExp(`(?:^|/c/)${escapedCid}(?:$|/)`) },
+      ],
+    }).lean();
+
+    if (!matched && !user) {
+      const isChan = m?.peerId?.className === "PeerChannel";
+      console.log(`[setup] channel post from unlinked channel id: ${isChan ? `-100${cleanCid}` : `-${cleanCid}`}`);
+      return;
+    }
+
+    const isChan = m?.peerId?.className === "PeerChannel";
+    const channelId = user?.channel_id || (isChan ? `-100${cleanCid}` : `-${cleanCid}`);
+    const ownerId = user ? user.id : null;
+    if (await indexPost(m, { cleanCid, channelId, ownerId })) {
+      if (ownerId) emitSyncChange(ownerId, 0);
+      emitSyncChange("system", 0);
+    }
   } catch (e) {
     console.error("[indexer]", e);
   }
 }
 
-/** Upload a file from disk into the channel. Returns the message id. */
-export async function sendDocument(storageId, filePath, fileName, caption) {
-  const channel = await channelForStorage(storageId);
-  const msg = await tg.client.sendFile(channel, {
+function assertClient() {
+  if (!tg.client) throw err(tg.error || "Telegram offline", 503);
+}
+
+function assertReady() {
+  assertClient();
+  if (!tg.ready || !tg.channel) throw err(tg.error || "Telegram storage not connected", 503);
+}
+
+/** Upload a file from disk into the channel. `onProgress` gets 0..1. Returns the message id. */
+export async function sendDocument(filePath, fileName, caption, peer = null, { onProgress } = {}) {
+  let target;
+  if (peer) {
+    assertClient();
+    target = await resolvePeer(peer);
+  } else {
+    assertReady();
+    target = tg.channel;
+  }
+  if (encryptionOn()) return sendSealed(target, filePath, caption, onProgress);
+  const msg = await tg.client.sendFile(target, {
     file: filePath,
     caption,
     forceDocument: true,
+    workers: cfg.tgUploadWorkers,
+    ...(onProgress ? { progressCallback: onProgress } : {}),
     attributes: [new Api.DocumentAttributeFilename({ fileName })],
   });
   return msg.id;
 }
 
-export async function getMessage(storageId, msgId) {
-  const channel = await channelForStorage(storageId);
-  const [m] = await tg.client.getMessages(channel, { ids: [msgId] });
+/** Sends an encrypted copy. The message shows neither the name nor the kind of file. */
+async function sendSealed(target, filePath, caption, onProgress = null) {
+  const sealed = await sealFile(filePath);
+  try {
+    const part = /;p=\d+\/\d+/.exec(caption || "")?.[0] || ";p=1/1";
+    const msg = await tg.client.sendFile(target, {
+      file: sealed.file,
+      caption: `tm1;f=encrypted${part}`,
+      forceDocument: true,
+      workers: cfg.tgUploadWorkers,
+      ...(onProgress ? { progressCallback: onProgress } : {}),
+      attributes: [new Api.DocumentAttributeFilename({ fileName: "encrypted.bin" })],
+    });
+    try {
+      await rememberKey(target, msg.id, sealed);
+    } catch (e) {
+      await deleteMessages([msg.id], target); // without its salt nobody could ever open it
+      throw e;
+    }
+    return msg.id;
+  } finally {
+    await fsp.rm(sealed.file, { force: true }).catch(() => {});
+  }
+}
+
+/** Upload a playable MP4 video into the channel with streaming attributes. Returns the message id. */
+export async function sendStreamableVideo(
+  filePath,
+  fileName,
+  caption,
+  peer = null,
+  { duration = 0, width = 0, height = 0, thumb = null } = {}
+) {
+  let target;
+  if (peer) {
+    assertClient();
+    target = await resolvePeer(peer);
+  } else {
+    assertReady();
+    target = tg.channel;
+  }
+  if (encryptionOn()) return sendSealed(target, filePath, caption); // plays in TeleMoon, not inside Telegram
+  const attrs = [
+    new Api.DocumentAttributeVideo({
+      duration: Math.max(0, Math.round(duration || 0)),
+      w: Math.max(0, Math.round(width || 0)),
+      h: Math.max(0, Math.round(height || 0)),
+      supportsStreaming: true,
+    }),
+    new Api.DocumentAttributeFilename({ fileName }),
+  ];
+  const msg = await tg.client.sendFile(target, {
+    file: filePath,
+    caption,
+    forceDocument: false,
+    supportsStreaming: true,
+    workers: cfg.tgUploadWorkers,
+    ...(thumb ? { thumb } : {}),
+    attributes: attrs,
+  });
+  return msg.id;
+}
+
+export async function getMessage(msgId, peer = null) {
+  let target;
+  if (peer) {
+    assertClient();
+    target = await resolvePeer(peer);
+  } else {
+    assertReady();
+    target = tg.channel;
+  }
+  const [m] = await tg.client.getMessages(target, { ids: [msgId] });
   if (!m || !m.media) throw err(`message ${msgId} missing in channel (deleted?)`, 502);
   return m;
 }
 
-export async function deleteMessages(messages) {
-  if (!messages.length) return;
-  const insert = q(
-    `INSERT OR IGNORE INTO deletion_queue(storage_id,msg_id,created_at) VALUES (?,?,?)`
-  );
-  for (const message of messages) {
-    if (message?.storage_id && message?.msg_id)
-      insert.run(message.storage_id, message.msg_id, now());
+export async function deleteMessages(ids, peer = null) {
+  if (!tg.client || !ids.length) return;
+  let target;
+  if (peer) {
+    target = await resolvePeer(peer);
+  } else {
+    if (!tg.ready || !tg.channel) return;
+    target = tg.channel;
   }
-  return drainDeletionQueue();
-}
-
-let isDraining = false;
-
-/** Retry-safe removal: queued rows survive restarts and Telegram outages. */
-export async function drainDeletionQueue() {
-  if (!tg.ready || !tg.client || isDraining) return;
-  isDraining = true;
-  try {
-    // Drop messages that permanently failed after 10 retries
-    q(`DELETE FROM deletion_queue WHERE attempts >= 10`).run();
-
-    const grouped = new Map();
-    for (const message of q(`SELECT storage_id,msg_id FROM deletion_queue WHERE attempts < 10 ORDER BY created_at`).all()) {
-      if (!grouped.has(message.storage_id)) grouped.set(message.storage_id, []);
-      grouped.get(message.storage_id).push(message.msg_id);
-    }
-    for (const [storageId, ids] of grouped) {
-      const channel = await channelForStorage(storageId).catch((error) => {
-        console.warn("[tg] deleteMessages storage:", error.message);
-        return null;
+  for (let i = 0; i < ids.length; i += 100) {
+    try {
+      await tg.client.deleteMessages(target, ids.slice(i, i + 100), {
+        revoke: true,
       });
-      if (!channel) continue;
-      for (let i = 0; i < ids.length; i += 100) {
-        const batch = ids.slice(i, i + 100);
-        const placeholders = batch.map(() => "?").join(",");
-        try {
-          await tg.client.deleteMessages(channel, batch, { revoke: true });
-          q(`DELETE FROM deletion_queue WHERE storage_id=? AND msg_id IN (${placeholders})`)
-            .run(storageId, ...batch);
-        } catch (e) {
-          console.warn("[tg] deleteMessages:", e.message);
-          q(`UPDATE deletion_queue SET attempts=attempts+1,last_error=?
-             WHERE storage_id=? AND msg_id IN (${placeholders})`)
-            .run(String(e.message || e).slice(0, 500), storageId, ...batch);
-        }
-      }
+      await forgetKeys(target, ids.slice(i, i + 100));
+    } catch (e) {
+      console.warn("[tg] deleteMessages:", e.message);
     }
-  } finally {
-    isDraining = false;
   }
 }
 
@@ -268,114 +859,29 @@ export async function drainDeletionQueue() {
  * over-fetch to the previous 4 KB boundary and trim.
  * `write(buf) -> Promise<boolean>` returns false to abort (client gone).
  */
-export async function streamRange(storageId, msgId, from, to, write) {
-  const m = await getMessage(storageId, msgId);
-  const aligned = from - (from % 4096);
-  let skip = from - aligned;
-  let remaining = to - from + 1;
+export async function streamRange(msgId, from, to, write, peer = tg.channel) {
+  const m = await getMessage(msgId, peer);
+  const fromBig = BigInt(from);
+  const toBig = BigInt(to);
+  const alignedBig = fromBig - (fromBig % 4096n);
+  let skip = Number(fromBig - alignedBig);
+  let remaining = toBig - fromBig + 1n;
+  const opener = await openerFor(peer || tg.channel, msgId, alignedBig);
 
   for await (const piece of tg.client.iterDownload({
     file: m.media,
-    offset: bigInt(aligned),
+    offset: bigInt(alignedBig.toString()),
     requestSize: 512 * 1024,
   })) {
-    let buf = Buffer.from(piece);
+    let buf = opener ? opener.update(piece) : Buffer.from(piece);
     if (skip > 0) {
       if (buf.length <= skip) { skip -= buf.length; continue; }
       buf = buf.subarray(skip);
       skip = 0;
     }
-    if (buf.length > remaining) buf = buf.subarray(0, remaining);
-    remaining -= buf.length;
+    if (BigInt(buf.length) > remaining) buf = buf.subarray(0, Number(remaining));
+    remaining -= BigInt(buf.length);
     const keepGoing = await write(buf);
-    if (!keepGoing || remaining <= 0) break; // breaking closes the iterator
+    if (!keepGoing || remaining <= 0n) break; // breaking closes the iterator
   }
-}
-
-/**
- * Scans channel history for unindexed documents and verifies integrity of existing chunks.
- */
-export async function scanAndRepairChannel(userId) {
-  if (!tg.ready || !tg.client) throw err(tg.error || "Telegram offline", 503);
-  const storage = getActiveStorage(userId);
-  if (!storage) throw err("No active Telegram storage connected for this account", 400);
-
-  const channel = await channelForStorage(storage.id);
-
-  // 1. Audit user's mapped chunks
-  const userChunks = q(
-    `SELECT c.file_id, c.idx, c.msg_id, c.storage_id, n.name
-     FROM chunks c JOIN nodes n ON c.file_id = n.id
-     WHERE n.owner_id = ? AND c.storage_id = ? AND n.deleted_at IS NULL`
-  ).all(userId, storage.id);
-
-  const missingChunks = [];
-  for (let i = 0; i < userChunks.length; i += 100) {
-    const batch = userChunks.slice(i, i + 100);
-    try {
-      const msgs = await tg.client.getMessages(channel, { ids: batch.map((c) => c.msg_id) });
-      batch.forEach((c, idx) => {
-        const m = msgs[idx];
-        if (!m || !m.media) {
-          missingChunks.push({
-            fileId: c.file_id,
-            fileName: c.name,
-            partIndex: c.idx,
-            msgId: c.msg_id,
-          });
-        }
-      });
-    } catch (auditErr) {
-      console.warn("[scan/repair audit]", auditErr.message);
-    }
-  }
-
-  // 2. Discover unindexed documents posted directly in the channel
-  const existingMsgIds = new Set(
-    q(`SELECT msg_id FROM chunks WHERE storage_id = ?`).all(storage.id).map((r) => r.msg_id)
-  );
-
-  const newlyIndexedFiles = [];
-  try {
-    for await (const m of tg.client.iterMessages(channel, { limit: 500 })) {
-      if (!m || !m.id) continue;
-      if (existingMsgIds.has(m.id)) continue;
-      if ((m.message || "").startsWith("tm1;")) continue; // TeleMoon upload part
-      const doc = m.media?.document;
-      if (!doc) continue;
-
-      const fnAttr = doc.attributes?.find((a) => a.className === "DocumentAttributeFilename");
-      const name = String(fnAttr?.fileName || `telegram_${m.id}`)
-        .trim()
-        .replace(/[/\\\0]/g, "-")
-        .slice(0, 255) || `telegram_${m.id}`;
-      const size = Number(doc.size?.toString?.() ?? doc.size);
-      const inbox = ensureInboxFolder(userId, storage.id);
-      const node = createFileNode({
-        parentId: inbox.id,
-        name,
-        size,
-        mime: doc.mimeType || null,
-        ownerId: userId,
-        storageId: storage.id,
-        parts: [{ msg_id: m.id, size, storage_id: storage.id }],
-      });
-      existingMsgIds.add(m.id);
-      newlyIndexedFiles.push({
-        id: node.id,
-        name: node.name,
-        size: node.size,
-        msgId: m.id,
-      });
-    }
-  } catch (scanErr) {
-    console.warn("[scan/repair history]", scanErr.message);
-  }
-
-  return {
-    channelTitle: storage.channel_title || "Telegram Channel",
-    totalChunksChecked: userChunks.length,
-    missingChunks,
-    newlyIndexedFiles,
-  };
 }

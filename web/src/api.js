@@ -1,8 +1,23 @@
+import { chunkedUpload } from "./upload.js";
+
 export const token = {
   get: () => localStorage.getItem("tm_token") || "",
   set: (t) => localStorage.setItem("tm_token", t),
   clear: () => localStorage.removeItem("tm_token"),
 };
+let _mediaToken = "";
+export function clearMediaToken() {
+  _mediaToken = "";
+}
+export async function refreshMediaToken() {
+  if (!token.get()) {
+    _mediaToken = "";
+    return "";
+  }
+  const data = await j("GET", "/api/auth/media-token");
+  _mediaToken = data?.mediaToken || "";
+  return _mediaToken;
+}
 export const savedUser = {
   get: () => { try { return JSON.parse(localStorage.getItem("tm_user")); } catch { return null; } },
   set: (u) => localStorage.setItem("tm_user", JSON.stringify(u)),
@@ -10,12 +25,11 @@ export const savedUser = {
 };
 
 async function j(method, url, body) {
-  const legacyToken = token.get();
   const res = await fetch(url, {
     method,
     headers: {
       ...(body ? { "Content-Type": "application/json" } : {}),
-      ...(legacyToken ? { Authorization: "Bearer " + legacyToken } : {}),
+      Authorization: "Bearer " + token.get(),
     },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -24,122 +38,122 @@ async function j(method, url, body) {
   return data;
 }
 
-import { encryptChunkBlob } from "./crypto.js";
-
 export const api = {
-  publicStatus: () => j("GET", "/api/public-status"),
   status: () => j("GET", "/api/status"),
+  publicStatus: () => j("GET", "/api/public-status"),
+  forgot: (handle) => j("POST", "/api/auth/forgot", { handle }),
+  resetPassword: (b) => j("POST", "/api/auth/reset", b),
+  changePassword: (b) => j("POST", "/api/auth/change-password", b),
+  login: (b) => j("POST", "/api/auth/login", b),
+  signup: (b) => j("POST", "/api/auth/signup", b),
   enter: (b) => j("POST", "/api/auth/enter", b),
   me: () => j("GET", "/api/auth/me"),
-  logout: () => j("POST", "/api/auth/logout"),
+  logout: () => j("POST", "/api/auth/logout").catch(() => ({})),
+  mediaToken: () => j("GET", "/api/auth/media-token"),
+  startTelegramLink: () => j("POST", "/api/tg/link", {}),
+  startResetLink: (password) => j("POST", "/api/tg/link", { purpose: "reset", password }),
+  telegramLink: () => j("GET", "/api/tg/link"),
   dialogs: () => j("GET", "/api/tg/dialogs"),
-  saveChannel: (link) => j("POST", "/api/tg/connect", { link }),
+  connect: (link) => j("POST", "/api/tg/connect", { link }),
+  saveChannel: (channel_id) => j("POST", "/api/user/channel", { channel_id }),
   children: (id) => j("GET", `/api/nodes/${id}/children`),
   mkdir: (parentId, name) => j("POST", "/api/folders", { parentId, name }),
   rename: (id, name) => j("PATCH", `/api/nodes/${id}`, { name }),
   move: (id, parentId) => j("PATCH", `/api/nodes/${id}`, { parentId }),
   del: (id) => j("DELETE", `/api/nodes/${id}`),
-  trash: () => j("GET", "/api/trash"),
-  restore: (id) => j("POST", `/api/trash/${id}/restore`),
-  purge: (id) => j("DELETE", `/api/trash/${id}`),
-  emptyTrash: () => j("DELETE", "/api/trash"),
   search: (q) => j("GET", `/api/search?q=${encodeURIComponent(q)}`),
-  uploads: () => j("GET", "/api/uploads"),
-  upload: (id) => j("GET", `/api/uploads/${id}`),
-  createUpload: (b) => j("POST", "/api/uploads", b),
-  completeUpload: (id) => j("POST", `/api/uploads/${id}/complete`),
-  abortUpload: (id) => j("DELETE", `/api/uploads/${id}`),
-  share: (id, expiresInHours = null) => j("POST", `/api/nodes/${id}/share`, { expiresInHours }),
-  nodeShares: (id) => j("GET", `/api/nodes/${id}/shares`),
-  revokeShare: (id) => j("DELETE", `/api/shares/${id}`),
-  scanChannel: () => j("POST", "/api/tg/scan"),
-  fileUrl: (id, dl = false) => `/api/files/${id}/content${dl ? "?dl=1" : ""}`,
-  folderZipUrl: (id) => `/api/folders/${id}/download`,
+  segments: (id) => j("GET", `/api/files/${id}/segments`),
+  splitVideo: (id) => j("POST", `/api/files/${id}/segments`),
+  share: (id, b) => j("POST", `/api/nodes/${id}/share`, b || {}),
+  sharing: (id) => j("GET", `/api/nodes/${id}/sharing`),
+  removeLink: (id) => j("DELETE", `/api/shares/${id}`),
+  setPerson: (id, handle, role) => j("PUT", `/api/nodes/${id}/people`, { handle, role }),
+  removePerson: (id, handle) => j("DELETE", `/api/nodes/${id}/people/${encodeURIComponent(handle)}`),
+  shared: () => j("GET", "/api/shared"),
+  leaveShared: (id) => j("DELETE", `/api/shared/${id}`),
+  trash: () => j("GET", "/api/trash"),
+  restore: (id) => j("POST", `/api/nodes/${id}/restore`, {}),
+  deleteForever: (id) => j("DELETE", `/api/trash/${id}`),
+  activity: (before) => j("GET", `/api/activity${before ? `?before=${before}` : ""}`),
+  importStatus: () => j("GET", "/api/tg/import"),
+  startImport: () => j("POST", "/api/tg/import", {}),
+  stopImport: () => j("DELETE", "/api/tg/import"),
+  autoOrganize: (folderId) => j("POST", `/api/folders/${folderId}/auto-organize`),
+  folderTree: (within) => j("GET", `/api/folders/tree${within ? `?within=${within}` : ""}`),
+  batchMove: (ids, targetParentId) => j("POST", "/api/nodes/move", { ids, targetParentId }),
+  getDropLinks: (folderId) => j("GET", `/api/folders/${folderId}/drop-links`),
+  getAllDropLinks: () => j("GET", "/api/drop-links"),
+  createDropLink: (folderId, b) => j("POST", `/api/folders/${folderId}/drop-links`, b),
+  updateDropLink: (id, b) => j("PATCH", `/api/drop-links/${id}`, b),
+  deleteDropLink: (id) => j("DELETE", `/api/drop-links/${id}`),
+  getApiKeys: () => j("GET", "/api/api-keys"),
+  createApiKey: (b) => j("POST", "/api/api-keys", b),
+  getApiKeyUsage: (id, before) => j("GET", `/api/api-keys/${id}/usage${before ? `?before=${before}` : ""}`),
+  revokeApiKey: (id) => j("DELETE", `/api/api-keys/${id}`),
+  hostCheck: () => j("GET", "/api/admin/host-check"),
+  ping: () => j("GET", "/api/ping"),
+  keepAlive: () => j("GET", "/api/keep-alive"),
+  triggerPing: () => j("POST", "/api/keep-alive", { action: "ping" }),
+  updateKeepAlive: (b) => j("POST", "/api/keep-alive", b),
+  getDropInfo: async (code) => {
+    const res = await fetch(`/api/drop/${encodeURIComponent(code)}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Drop link not found or inactive");
+    return data;
+  },
+  verifyDropPassword: async (code, password) => {
+    const res = await fetch(`/api/drop/${encodeURIComponent(code)}/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Incorrect password or PIN");
+    return data;
+  },
+  fileUrl: (id, dl = false) =>
+    `/api/files/${id}/content?t=${encodeURIComponent(_mediaToken || token.get())}${dl ? "&dl=1" : ""}`,
+  folderZipUrl: (id) =>
+    `/api/folders/${id}/download?t=${encodeURIComponent(_mediaToken || token.get())}`,
+  downloadBlob: async (url) => {
+    const res = await fetch(url, {
+      headers: {
+        Authorization: "Bearer " + token.get(),
+      },
+    });
+    if (!res.ok) {
+      let msg = "Download failed";
+      try {
+        const data = await res.json();
+        msg = data.error || msg;
+      } catch (_) {
+        msg = `${res.status} ${res.statusText}`;
+      }
+      throw new Error(msg);
+    }
+    return await res.blob();
+  },
 };
 
-function putPart(uploadId, idx, blob, onProgress, handle) {
-  return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest();
-    handle.xhr = x;
-    x.open("PUT", `/api/uploads/${uploadId}/parts/${idx}`);
-    const legacyToken = token.get();
-    if (legacyToken) x.setRequestHeader("Authorization", "Bearer " + legacyToken);
-    x.upload.onprogress = (e) => onProgress(e.loaded);
-    x.onload = () => {
-      if (x.status < 300) resolve();
-      else {
-        let msg = "part upload failed";
-        try { msg = JSON.parse(x.responseText).error || msg; } catch {}
-        reject(new Error(msg));
-      }
-    };
-    x.onerror = () => reject(new Error("network error"));
-    x.onabort = () => reject(Object.assign(new Error("cancelled"), { cancelled: true }));
-    x.send(blob);
+/** Upload into a folder. handle.cancelled + handle.xhr.abort() cancels and cleans up. */
+export function uploadFile(file, parentId, onProgress, handle = {}) {
+  return chunkedUpload({
+    base: "/api/uploads",
+    headers: () => ({ Authorization: "Bearer " + token.get() }),
+    body: { name: file.name, size: file.size, mime: file.type || null, parentId },
+    resumeKey: `${savedUser.get()?.id || ""}:${parentId}`,
+    file, onProgress, handle,
   });
 }
 
-/**
- * Slice the file client-side, optionally encrypting each part, and ship parts sequentially.
- * onProgress({loaded,total,part,parts}); handle.cancel() aborts + cleans up.
- */
-export async function uploadFile(file, parentId, onProgress, handle = {}, existing = null, passphrase = "") {
-  // If encrypting, calculate estimated overhead (28 bytes metadata + 16 bytes auth tag per chunk)
-  const isEncrypted = Boolean(passphrase || handle.passphrase || existing?.encrypted);
-  const activePassphrase = passphrase || handle.passphrase || "";
-
-  let uploadSize = file.size;
-  const chunkSize = existing?.chunkSize || 1536 * 1024 * 1024;
-  const parts = file.size === 0 ? 0 : Math.ceil(file.size / chunkSize);
-  if (isEncrypted && parts > 0) {
-    uploadSize = file.size + parts * (16 + 12 + 16); // salt (16) + iv (12) + auth tag (16)
-  }
-
-  const session = existing || await api.createUpload({
-    name: file.name,
-    size: uploadSize,
-    mime: isEncrypted ? "application/octet-stream" : file.type || null,
-    parentId,
-    lastModified: file.lastModified,
-    encrypted: isEncrypted ? 1 : 0,
+export function uploadFileToDrop(code, ticket, file, onProgress, handle = {}) {
+  let current = ticket;
+  return chunkedUpload({
+    base: `/api/drop/${encodeURIComponent(code)}/uploads`,
+    headers: () => ({ "X-Drop-Ticket": current }),
+    onReply: (r) => { if (r.ticket) current = r.ticket; },
+    body: { name: file.name, size: file.size, mime: file.type || null },
+    resumeKey: `drop:${code}`,
+    file, onProgress, handle,
   });
-
-  const { id } = session;
-  handle.uploadId = id;
-  const stored = new Set((session.parts || []).map((part) => part.idx));
-  let done = (session.parts || []).reduce((sum, part) => sum + part.size, 0);
-  onProgress({ loaded: done, total: session.size, part: stored.size, parts });
-
-  let sharedSalt = null;
-  try {
-    for (let i = 0; i < parts; i++) {
-      if (handle.cancelled) throw Object.assign(new Error("cancelled"), { cancelled: true });
-      if (stored.has(i)) continue;
-      let rawBlob = file.slice(i * session.chunkSize, Math.min((i + 1) * session.chunkSize, file.size));
-      let blobToSend = rawBlob;
-
-      if (isEncrypted && activePassphrase) {
-        const encResult = await encryptChunkBlob(rawBlob, activePassphrase, sharedSalt);
-        blobToSend = encResult.blob;
-        sharedSalt = encResult.salt;
-      }
-
-      let attempt = 0;
-      for (;;) {
-        try {
-          await putPart(id, i, blobToSend, (loaded) =>
-            onProgress({ loaded: done + loaded, total: session.size, part: i + 1, parts }), handle);
-          break;
-        } catch (e) {
-          if (e.cancelled || ++attempt >= 5) throw e;
-          await new Promise((r) => setTimeout(r, Math.min(1000 * 2 ** attempt, 15000)));
-        }
-      }
-      done += blobToSend.size;
-      onProgress({ loaded: done, total: session.size, part: i + 1, parts });
-    }
-    return await api.completeUpload(id);
-  } catch (e) {
-    throw e;
-  }
 }
