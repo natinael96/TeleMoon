@@ -4,4 +4,6 @@ server/data/
 data/
 *.db*
 .env
+.env.local
+web/dev-dist/
 *.log

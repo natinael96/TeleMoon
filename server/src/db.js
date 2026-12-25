@@ -14,6 +14,12 @@ fs.mkdirSync(path.join(cfg.tmpDir, "jobs"), { recursive: true });
 
 export const now = () => Date.now();
 export const uid = () => nanoid(12);
+
+/** A name for a file or folder: no path in it, and nothing invisible. */
+export const cleanName = (raw) => {
+  const name = String(raw ?? "").replace(/[\x00-\x1f\x7f]/g, "").replace(/[/\\]/g, "-").trim().slice(0, 255).trim();
+  return /^\.{1,2}$/.test(name) ? name.replace(/\./g, "_") : name;
+};
 export const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /* ==========================================================================
@@ -57,6 +63,9 @@ const nodeSchema = new mongoose.Schema({
   telegram_post_key: { type: String },
 });
 nodeSchema.index({ parent_id: 1 });
+nodeSchema.index({ owner_id: 1, id: 1 }); // snapshot pages
+nodeSchema.index({ blob_id: 1 }); // "does anything still use this content?"
+nodeSchema.index({ deleted_at: 1 }, { partialFilterExpression: { deleted_at: { $type: "number" } } });
 nodeSchema.index({ owner_id: 1, parent_id: 1, deleted_at: 1 });
 nodeSchema.index({ source_file_id: 1 });
 nodeSchema.index(
@@ -105,6 +114,10 @@ const uploadSchema = new mongoose.Schema({
   created_at: { type: Number, required: true },
 });
 
+uploadSchema.index({ user_id: 1 });
+uploadSchema.index({ drop_link_id: 1, status: 1 });
+uploadSchema.index({ updated_at: 1 });
+
 const uploadPartSchema = new mongoose.Schema({
   upload_id: { type: String, required: true },
   idx: { type: Number, required: true },
@@ -140,6 +153,7 @@ const fileVersionSchema = new mongoose.Schema({
   created_at: { type: Number, required: true },
 });
 fileVersionSchema.index({ node_id: 1, version: 1 }, { unique: true });
+fileVersionSchema.index({ blob_id: 1 });
 
 const syncJournalSchema = new mongoose.Schema({
   cursor: { type: Number, unique: true },
@@ -315,6 +329,8 @@ const videoJobSchema = new mongoose.Schema({
   completed_at: { type: Number, default: null },
 });
 
+videoJobSchema.index({ user_id: 1, source_sha256: 1, status: 1 });
+
 const dropLinkSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
   code: { type: String, required: true, unique: true },
@@ -327,6 +343,11 @@ const dropLinkSchema = new mongoose.Schema({
   created_at: { type: Number, required: true },
   updated_at: { type: Number, required: true },
 });
+
+// Codes are typed in by hand, so capitals do not matter.
+const ANY_CASE = { locale: "en", strength: 2 };
+dropLinkSchema.index({ code: 1 }, { name: "code_any_case", collation: ANY_CASE });
+dropLinkSchema.index({ owner_id: 1, folder_id: 1 });
 
 const tgEntitySchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
@@ -487,7 +508,7 @@ export async function connectDB() {
         updated_at: now(),
       },
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   );
 }
 
@@ -499,7 +520,7 @@ async function nextJournalCursor() {
   const doc = await Counter.findOneAndUpdate(
     { _id: "journal_cursor" },
     { $inc: { seq: 1 } },
-    { new: true, upsert: true }
+    { returnDocument: "after", upsert: true }
   );
   return doc.seq;
 }
@@ -576,7 +597,8 @@ export async function uniqueName(parentId, name, ownerId) {
 }
 
 export async function getNode(id) {
-  return Node.findOne({ id }).lean();
+  // Ids come straight from requests. Anything but text would be read by MongoDB as a query.
+  return typeof id === "string" ? Node.findOne({ id }).lean() : null;
 }
 
 /**
@@ -611,14 +633,27 @@ export async function requireOwnedNode(
   return node;
 }
 
-export async function breadcrumb(id) {
-  const trail = [];
-  let cur = await getNode(id);
-  while (cur) {
-    trail.unshift({ id: cur.id, name: cur.name });
-    cur = cur.parent_id ? await getNode(cur.parent_id) : null;
+/** An item and every folder above it, nearest first, in one query however deep it is. */
+export async function withAncestors(id) {
+  if (typeof id !== "string") return [];
+  const [row] = await Node.aggregate([
+    { $match: { id } },
+    { $graphLookup: { from: Node.collection.name, startWith: "$parent_id", connectFromField: "parent_id", connectToField: "id", as: "above" } },
+  ]);
+  if (!row) return [];
+  const byId = new Map(row.above.map((n) => [n.id, n]));
+  const { above: _above, ...node } = row;
+  const chain = [];
+  const seen = new Set();
+  for (let cur = node; cur && !seen.has(cur.id); cur = byId.get(cur.parent_id)) {
+    seen.add(cur.id);
+    chain.push(cur);
   }
-  return trail;
+  return chain;
+}
+
+export async function breadcrumb(id) {
+  return (await withAncestors(id)).reverse().map((n) => ({ id: n.id, name: n.name }));
 }
 
 export async function children(parentId, ownerId) {
@@ -635,28 +670,23 @@ export async function children(parentId, ownerId) {
 
 /** All node ids in a subtree (inclusive), scoped to ownerId when given. */
 export async function subtreeIds(id, ownerId = null) {
-  const result = [id];
-  const queue = [id];
-  while (queue.length) {
-    const parentId = queue.shift();
-    const filter = ownerId ? { parent_id: parentId, owner_id: ownerId } : { parent_id: parentId };
-    const kids = await Node.find(filter, { id: 1 }).lean();
+  const all = new Set([id]);
+  let level = [id];
+  while (level.length) { // one query per level, not per folder
+    const kids = await Node.find({ parent_id: { $in: level }, ...(ownerId ? { owner_id: ownerId } : {}) }, { id: 1, type: 1 }).lean();
+    level = [];
     for (const k of kids) {
-      result.push(k.id);
-      queue.push(k.id);
+      if (all.has(k.id)) continue;
+      all.add(k.id);
+      if (k.type === "folder") level.push(k.id);
     }
   }
-  return result;
+  return [...all];
 }
 
 /** True if `maybeAncestorId` is an ancestor of (or equal to) `nodeId`. */
 export async function isAncestor(maybeAncestorId, nodeId) {
-  let cur = await getNode(nodeId);
-  while (cur) {
-    if (cur.id === maybeAncestorId) return true;
-    cur = cur.parent_id ? await getNode(cur.parent_id) : null;
-  }
-  return false;
+  return (await withAncestors(nodeId)).some((n) => n.id === maybeAncestorId);
 }
 
 /** Folder used by the indexer for files posted directly in the channel. */
@@ -991,7 +1021,7 @@ export async function createFolderNode({ parentId, name, ownerId, deviceId }) {
   const id = uid();
   const t = now();
 
-  const safeName = await uniqueName(parentId, name, ownerId);
+  const safeName = await uniqueName(parentId, cleanName(name) || "folder", ownerId);
   await new Node({
     id,
     parent_id: parentId,
@@ -1038,6 +1068,8 @@ export async function createFileNode({
   sourceFileId = null,
   telegramPostKey = null,
 }) {
+  name = cleanName(name) || "file";
+  if (replaceNodeId !== null && typeof replaceNodeId !== "string") throw Object.assign(new Error("Invalid file id"), { status: 400 });
   const t = now();
   let nodeId = replaceNodeId || uid();
   let targetBlobId = blobId;
@@ -1104,16 +1136,14 @@ export async function createFileNode({
       await new Blob({ ...blob, sha256: null, verified: false }).save();
     }
 
-    for (let i = 0; i < parts.length; i++) {
-      await new Chunk({
-        file_id: nodeId,
-        idx: i,
-        msg_id: parts[i].msg_id,
-        size: parts[i].size,
-        blob_id: targetBlobId,
-        channel_id: parts[i].channel_id || defaultChannelId || null,
-      }).save();
-    }
+    await Chunk.insertMany(parts.map((part, idx) => ({
+      file_id: nodeId,
+      idx,
+      msg_id: part.msg_id,
+      size: part.size,
+      blob_id: targetBlobId,
+      channel_id: part.channel_id || defaultChannelId || null,
+    })));
   } else {
     // Reusing existing blob — copy deduplicated chunk mappings
     const existingChunks = await getChunksForNodeOrBlob({ id: nodeId, blob_id: targetBlobId }, targetBlobId);
@@ -1335,7 +1365,7 @@ export async function updateNode({ id, name, parentId, ownerId, deviceId, ifMatc
   }
 
   if (name !== undefined) {
-    const clean = String(name).trim().replace(/[/\\]/g, "-");
+    const clean = cleanName(name);
     if (!clean) throw Object.assign(new Error("Name required"), { status: 400 });
     targetName = clean;
   }
@@ -1395,9 +1425,11 @@ export async function getTrash(ownerId) {
 
 export async function registerDevice({ id, userId, name, platform, appVersion }) {
   const t = now();
-  const devId = id || uid();
+  let devId = id ? String(id).slice(0, 100) : uid();
+  // An id that is someone else's gets a new one, so that nobody can read or rename another person's device.
+  if (await Device.exists({ id: devId, user_id: { $ne: userId } })) devId = uid();
   await Device.findOneAndUpdate(
-    { id: devId },
+    { id: devId, user_id: userId },
     {
       $set: {
         name: name || "Unnamed Device",
@@ -1412,13 +1444,13 @@ export async function registerDevice({ id, userId, name, platform, appVersion })
         created_at: t,
       },
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   );
   return Device.findOne({ id: devId }).lean();
 }
 
-export async function updateDeviceCursor(deviceId, cursor) {
-  await Device.updateOne({ id: deviceId }, { $set: { last_cursor: Number(cursor), last_seen_at: now() } });
+export async function updateDeviceCursor(deviceId, userId, cursor) {
+  await Device.updateOne({ id: String(deviceId), user_id: userId }, { $set: { last_cursor: Number(cursor), last_seen_at: now() } });
 }
 
 export async function getDevices(userId) {
@@ -1438,10 +1470,8 @@ export async function createSSETicket(userId) {
 
 export async function verifyAndConsumeSSETicket(ticket) {
   const t = now();
-  const row = await SseTicket.findOne({ ticket, created_at: { $gt: t - 60000 } }).lean();
-  if (!row) return null;
-  await SseTicket.deleteOne({ ticket });
-  return row.user_id;
+  const row = await SseTicket.findOneAndDelete({ ticket: String(ticket), created_at: { $gt: t - 60000 } }).lean();
+  return row?.user_id || null;
 }
 
 /* ==========================================================================
@@ -1555,7 +1585,7 @@ export async function generateDropCode() {
   for (let attempt = 0; attempt < 50; attempt++) {
     const code = crypto.randomBytes(6).toString("base64url").replace(/[-_]/g, "").slice(0, 8);
     if (code.length < 8) continue;
-    const exists = await DropLink.findOne({ code: { $regex: new RegExp(`^${escapeRegex(code)}$`, "i") } });
+    const exists = await DropLink.exists({ code }).collation(ANY_CASE);
     if (!exists) return code;
   }
   return crypto.randomBytes(8).toString("hex").slice(0, 10);
@@ -1564,8 +1594,10 @@ export async function generateDropCode() {
 async function populateDropLink(link) {
   if (!link) return null;
   const obj = link.toObject ? link.toObject() : { ...link };
-  const user = await User.findOne({ id: obj.owner_id }, { handle: 1 }).lean();
-  const node = await Node.findOne({ id: obj.folder_id }, { name: 1 }).lean();
+  const [user, node] = await Promise.all([
+    User.findOne({ id: obj.owner_id }, { handle: 1 }).lean(),
+    Node.findOne({ id: obj.folder_id }, { name: 1 }).lean(),
+  ]);
   obj.owner_handle = user?.handle || null;
   obj.folder_name = node?.name || null;
   return obj;
@@ -1574,27 +1606,27 @@ async function populateDropLink(link) {
 export async function createDropLink({ folderId, ownerId, code, password, title }) {
   const folder = await getNode(folderId);
   if (!folder || folder.type !== "folder" || folder.deleted_at) {
-    throw new Error("Target folder not found");
+    throw Object.assign(new Error("Target folder not found"), { status: 404 });
   }
   if (folder.owner_id && folder.owner_id !== ownerId) {
-    throw new Error("Folder does not belong to you");
+    throw Object.assign(new Error("Folder does not belong to you"), { status: 403 });
   }
 
-  let finalCode = (code || "").trim().replace(/^#+/, "");
+  let finalCode = String(code || "").trim().replace(/^#+/, "");
   if (finalCode) {
     if (!/^[a-zA-Z0-9_-]{1,32}$/.test(finalCode)) {
-      throw new Error("Key must be 1–32 letters, numbers, hyphens, or underscores");
+      throw Object.assign(new Error("Key must be 1–32 letters, numbers, hyphens, or underscores"), { status: 400 });
     }
-    const existing = await DropLink.findOne({ code: { $regex: new RegExp(`^${escapeRegex(finalCode)}$`, "i") } });
+    const existing = await DropLink.exists({ code: finalCode }).collation(ANY_CASE);
     if (existing) {
-      throw new Error(`The code or link "${finalCode}" is already in use. Please choose another.`);
+      throw Object.assign(new Error(`The code or link "${finalCode}" is already in use. Please choose another.`), { status: 409 });
     }
   } else {
     finalCode = await generateDropCode();
   }
 
   const id = uid();
-  const passwordHash = password && password.trim() ? bcrypt.hashSync(password.trim(), 10) : null;
+  const passwordHash = password && String(password).trim() ? await bcrypt.hash(String(password).trim(), 10) : null;
   const t = now();
 
   const link = await new DropLink({
@@ -1622,7 +1654,7 @@ export async function getDropLinkById(id) {
 export async function getDropLinkByCode(code) {
   const clean = String(code || "").trim().replace(/^#+/, "");
   if (!clean) return null;
-  const link = await DropLink.findOne({ code: { $regex: new RegExp(`^${escapeRegex(clean)}$`, "i") } }).lean();
+  const link = await DropLink.findOne({ code: clean }).collation(ANY_CASE).lean();
   if (!link) return null;
   return populateDropLink(link);
 }
@@ -1639,27 +1671,24 @@ export async function getDropLinksByOwner(ownerId) {
 
 export async function updateDropLink(id, ownerId, { code, password, is_active, title }) {
   const existing = await DropLink.findOne({ id, owner_id: ownerId }).lean();
-  if (!existing) throw new Error("Drop link not found");
+  if (!existing) throw Object.assign(new Error("Drop link not found"), { status: 404 });
 
   let newCode = existing.code;
   const cleanNewCode = code !== undefined ? String(code).trim().replace(/^#+/, "") : "";
   if (cleanNewCode && cleanNewCode !== existing.code) {
     if (!/^[a-zA-Z0-9_-]{1,32}$/.test(cleanNewCode)) {
-      throw new Error("Key must be 1–32 letters, numbers, hyphens, or underscores");
+      throw Object.assign(new Error("Key must be 1–32 letters, numbers, hyphens, or underscores"), { status: 400 });
     }
-    const conflict = await DropLink.findOne({
-      code: { $regex: new RegExp(`^${escapeRegex(cleanNewCode)}$`, "i") },
-      id: { $ne: id },
-    });
+    const conflict = await DropLink.exists({ code: cleanNewCode, id: { $ne: id } }).collation(ANY_CASE);
     if (conflict) {
-      throw new Error(`The code or link "${cleanNewCode}" is already in use.`);
+      throw Object.assign(new Error(`The code or link "${cleanNewCode}" is already in use.`), { status: 409 });
     }
     newCode = cleanNewCode;
   }
 
   let newPasswordHash = existing.password_hash;
   if (password !== undefined) {
-    newPasswordHash = password && password.trim() ? bcrypt.hashSync(password.trim(), 10) : null;
+    newPasswordHash = password && String(password).trim() ? await bcrypt.hash(String(password).trim(), 10) : null;
   }
 
   const newActive = is_active !== undefined ? Boolean(is_active) : existing.is_active;

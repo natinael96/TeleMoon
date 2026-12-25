@@ -1,9 +1,9 @@
-// MTProto layer via GramJS. We deliberately avoid the Bot HTTP API
+// MTProto layer via teleproto, the maintained successor of GramJS. We deliberately avoid the Bot HTTP API
 // (20 MB download / 50 MB upload caps). Over MTProto a bot can move
 // up to 2 GB per message; a premium *user* session raises that to 4 GB.
-import telegram from "telegram";
-import sessionsMod from "telegram/sessions/index.js";
-import eventsMod from "telegram/events/index.js";
+import telegram from "teleproto";
+import sessionsMod from "teleproto/sessions";
+import eventsMod from "teleproto/events";
 import fsp from "node:fs/promises";
 import bigInt from "big-integer";
 import { applyAccountTier, cfg } from "./config.js";
@@ -11,12 +11,15 @@ import {
   createFileNode, getSetting, setSetting,
   saveTgEntity, getTgEntity, escapeRegex, User, Chunk, Node,
 } from "./db.js";
-import { encryptionOn, forgetKeys, openerFor, rememberKey, sealFile } from "./crypt.js";
+import { bareChannelId, encryptionOn, forgetKeys, openerFor, rememberKey, sealFile } from "./crypt.js";
 import { emitSyncChange } from "./sync.js";
 
 const { TelegramClient, Api } = telegram;
 const { StringSession } = sessionsMod;
 const { NewMessage, Raw } = eventsMod;
+
+/** The library is set up for one person's app by default; this server downloads for everybody at once. */
+export const clientOptions = { connectionRetries: 5, downloadPool: { download: { sessions: 4, inFlight: 4 } } };
 
 export const tg = {
   client: null,
@@ -153,7 +156,7 @@ export async function initTelegram({ enableIndexer = true } = {}) {
     new StringSession(cfg.session || ""),
     cfg.apiId,
     cfg.apiHash,
-    { connectionRetries: 5 }
+    clientOptions
   );
 
   if (cfg.botToken) {
@@ -289,7 +292,7 @@ export async function connectByLink(link, { updateDefault = true } = {}) {
     const hash = parsed.hash;
     try {
       const upd = await tg.client.invoke(new Api.messages.ImportChatInvite({ hash }));
-      const chat = upd.chats?.[0];
+      const chat = upd.updates?.chats?.[0];
       if (chat) return await setChannel(chat, { updateDefault });
     } catch (e) {
       const errMsg = e.errorMessage || e.message || "";
@@ -841,6 +844,7 @@ export async function deleteMessages(ids, peer = null) {
     if (!tg.ready || !tg.channel) return;
     target = tg.channel;
   }
+  for (const id of ids) messagesOf(tg.client).delete(`${bareChannelId(target)}:${id}`);
   for (let i = 0; i < ids.length; i += 100) {
     try {
       await tg.client.deleteMessages(target, ids.slice(i, i + 100), {
@@ -853,35 +857,90 @@ export async function deleteMessages(ids, peer = null) {
   }
 }
 
+// Looking a message up is a round trip, and a player seeking in a video asks for the same one again and again.
+const MESSAGE_TTL_MS = 5 * 60_000;
+const seenMessages = new WeakMap(); // client -> Map("channel:id" -> { at, message })
+
+function messagesOf(client) {
+  if (!seenMessages.has(client)) seenMessages.set(client, new Map());
+  return seenMessages.get(client);
+}
+
+async function knownMessage(msgId, peer) {
+  const seen = messagesOf(tg.client);
+  const key = `${bareChannelId(peer)}:${msgId}`;
+  const hit = seen.get(key);
+  if (hit && Date.now() - hit.at < MESSAGE_TTL_MS) return hit.message;
+  const message = await getMessage(msgId, peer);
+  seen.delete(key);
+  seen.set(key, { at: Date.now(), message });
+  if (seen.size > 500) seen.delete(seen.keys().next().value);
+  return message;
+}
+
+const BLOCK = 512 * 1024; // the most Telegram gives per request; it wants offsets that are multiples of it
+
 /**
- * Stream bytes [from..to] (inclusive, chunk-local) of one stored message.
- * MTProto wants offsets aligned to 4096 and requestSize | 1 MB, so we
- * over-fetch to the previous 4 KB boundary and trim.
+ * `count` blocks of a file from block `index` on, fetched side by side. Shorter only at the end of the file.
+ * Telegram wants few downloads at a time but does not mind several requests in each, so that is where the speed is.
+ */
+async function fetchSpan(msgId, peer, index, count) {
+  const want = count * BLOCK;
+  for (let attempt = 1; ; attempt++) {
+    const { media } = await knownMessage(msgId, peer);
+    try {
+      const pieces = [];
+      let got = 0;
+      for await (const piece of tg.client.iterDownload(media, { offset: index * BLOCK, limit: want, requestSize: BLOCK })) {
+        pieces.push(piece);
+        got += piece.length;
+        if (got >= want) break;
+      }
+      const all = pieces.length === 1 ? Buffer.from(pieces[0]) : Buffer.concat(pieces);
+      return all.length > want ? all.subarray(0, want) : all;
+    } catch (e) {
+      // The address of a file inside a message wears out; reading the message again gives a new one.
+      if (attempt > 1 || !/FILE_REFERENCE/.test(e.errorMessage || e.message)) throw e;
+      messagesOf(tg.client).delete(`${bareChannelId(peer)}:${msgId}`);
+    }
+  }
+}
+
+/**
+ * Stream bytes [from..to] (inclusive, chunk-local) of one stored message. Whole blocks are fetched, one span ahead
+ * of the reader, and trimmed. Spans grow from 1 block, because players often open a file and leave again.
  * `write(buf) -> Promise<boolean>` returns false to abort (client gone).
  */
 export async function streamRange(msgId, from, to, write, peer = tg.channel) {
-  const m = await getMessage(msgId, peer);
-  const fromBig = BigInt(from);
-  const toBig = BigInt(to);
-  const alignedBig = fromBig - (fromBig % 4096n);
-  let skip = Number(fromBig - alignedBig);
-  let remaining = toBig - fromBig + 1n;
-  const opener = await openerFor(peer || tg.channel, msgId, alignedBig);
+  if (to < from) return;
+  const first = Math.floor(from / BLOCK);
+  const last = Math.floor(to / BLOCK);
+  const [opener] = await Promise.all([
+    openerFor(peer || tg.channel, msgId, first * BLOCK),
+    knownMessage(msgId, peer), // once, before two spans ask for it
+  ]);
 
-  for await (const piece of tg.client.iterDownload({
-    file: m.media,
-    offset: bigInt(alignedBig.toString()),
-    requestSize: 512 * 1024,
-  })) {
-    let buf = opener ? opener.update(piece) : Buffer.from(piece);
-    if (skip > 0) {
-      if (buf.length <= skip) { skip -= buf.length; continue; }
-      buf = buf.subarray(skip);
-      skip = 0;
-    }
-    if (BigInt(buf.length) > remaining) buf = buf.subarray(0, Number(remaining));
-    remaining -= BigInt(buf.length);
-    const keepGoing = await write(buf);
-    if (!keepGoing || remaining <= 0n) break; // breaking closes the iterator
+  let next = first;
+  let count = 1;
+  const fetchNext = () => {
+    if (next > last) return null;
+    const index = next;
+    const size = Math.min(count, last - index + 1);
+    next += size;
+    count = Math.min(count * 2, cfg.tgDownloadWorkers);
+    const data = fetchSpan(msgId, peer, index, size);
+    data.catch(() => {}); // reported when its turn comes; nobody may be left to hear it
+    return { index, size, data };
+  };
+
+  for (let span = fetchNext(); span; ) {
+    const ahead = span.index > first ? fetchNext() : null; // not before the reader wants more than the start
+    const raw = await span.data;
+    const buf = opener ? opener.update(raw) : raw;
+    const start = span.index * BLOCK;
+    const part = buf.subarray(Math.max(from - start, 0), Math.min(to - start + 1, buf.length));
+    if (part.length > 0 && !(await write(part))) return;
+    if (raw.length < span.size * BLOCK) return; // the file ends here
+    span = ahead || fetchNext();
   }
 }

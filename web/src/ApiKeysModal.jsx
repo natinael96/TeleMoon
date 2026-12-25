@@ -84,7 +84,7 @@ export default function ApiKeysModal({ onClose }) {
         <div className="modal-body" style={{ minHeight: "auto", padding: "20px", display: "block" }}>
           <p className="dim" style={{ margin: "0 0 14px", fontSize: "0.88rem" }}>
             A key lets another app keep its files here. It only sees its own folder.{" "}
-            <a href="https://github.com/eyuelkebede20/TeleMoon/blob/main/docs/UPLOADS.md#uploading-with-the-api" target="_blank" rel="noreferrer">How to use it</a>
+            <a href="https://github.com/natinael96/TeleMoon/blob/main/docs/UPLOADS.md#uploading-with-the-api" target="_blank" rel="noreferrer">How to use it</a>
           </p>
           <form onSubmit={create} style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12, width: "100%", maxWidth: "none", minWidth: 0, boxSizing: "border-box", marginBottom: 20, padding: 14, border: "1px solid var(--line)", borderRadius: 12, background: "var(--panel-2)" }}>
             <div style={{ display: "grid", gap: 8, gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 170px), 1fr))" }}>

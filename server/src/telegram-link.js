@@ -2,10 +2,10 @@
 // and picks a channel; Telegram itself makes the bot an administrator there. Nothing to copy or paste, and
 // Telegram tells us who picked it, so (unlike pasting an id) it is safe for people who are not admins here.
 import crypto from "node:crypto";
-import telegram from "telegram";
+import telegram from "teleproto";
 import bigInt from "big-integer";
 import { cfg } from "./config.js";
-import { TgLink, User, setUserChannelAndBackfill, uid } from "./db.js";
+import { TgLink, User, getUserChannelId, setUserChannelAndBackfill, uid } from "./db.js";
 import { RESET_PREFIX, resetMessage } from "./password-reset.js";
 import { resolvePeer, setChannel, tg } from "./telegram.js";
 
@@ -118,11 +118,13 @@ async function onText(tgUid, text) {
       resize: true,
       persistent: true,
       rows: [new Api.KeyboardButtonRow({
-        buttons: [new Api.KeyboardButtonRequestPeer({
+        buttons: [new Api.KeyboardButton({
           text: "Choose a channel",
-          buttonId: BUTTON_ID,
-          maxQuantity: 1,
-          peerType: new Api.RequestPeerTypeBroadcast({ userAdminRights: userRights(), botAdminRights: botRights() }),
+          type: new Api.ButtonTypeRequestPeer({
+            buttonId: BUTTON_ID,
+            maxQuantity: 1,
+            peerType: new Api.RequestPeerTypeBroadcast({ userAdminRights: userRights(), botAdminRights: botRights() }),
+          }),
         })],
       })],
     })
@@ -132,10 +134,12 @@ async function onText(tgUid, text) {
     tgUid,
     "No button? Use this one instead:",
     new Api.ReplyInlineMarkup({
-      rows: [new Api.KeyboardButtonRow({
-        buttons: [new Api.KeyboardButtonUrl({
+      rows: [new Api.KeyboardInlineButtonRow({
+        buttons: [new Api.KeyboardInlineButton({
           text: "Add me to a channel",
-          url: `https://t.me/${tg.botUsername}?startchannel&admin=post_messages+edit_messages+delete_messages`,
+          type: new Api.InlineButtonTypeUrl({
+            url: `https://t.me/${tg.botUsername}?startchannel&admin=post_messages+edit_messages+delete_messages`,
+          }),
         })],
       })],
     })
@@ -174,7 +178,7 @@ async function onChannel(tgUid, channelId, { asked }) {
   const link = await TgLink.findOneAndUpdate(
     { tg_uid: String(tgUid), state: "started", expires_at: { $gt: new Date() } },
     { $set: { state: "linking", error: null } },
-    { sort: { created_at: -1 }, new: true }
+    { sort: { created_at: -1 }, returnDocument: "after" }
   ).lean();
   if (!link) {
     const busy = await TgLink.exists({ tg_uid: String(tgUid), state: { $in: ["linking", "done"] }, expires_at: { $gt: new Date() } });
@@ -202,9 +206,11 @@ async function onChannel(tgUid, channelId, { asked }) {
       throw new NotAllowed("You need to be an administrator of that channel.");
     }
     const { id, title } = await setChannel(channel, { updateDefault: !tg.channel });
+    // The first connection also decides which Telegram account may reset the password. Later ones do not: that
+    // takes the password (purpose "reset"), or a borrowed session would be enough to take over the account.
+    const isFirst = !(await getUserChannelId(link.user_id));
     await setUserChannelAndBackfill(link.user_id, id);
-    // Also the account that may reset the password, unless one was chosen before.
-    await User.updateOne({ id: link.user_id, tg_uid: null }, { $set: { tg_uid: String(tgUid) } });
+    if (isFirst) await User.updateOne({ id: link.user_id, tg_uid: null }, { $set: { tg_uid: String(tgUid) } });
     await TgLink.updateOne({ id: link.id }, { $set: { state: "done", channel_id: id, channel_title: title } });
     await say(tgUid, `Done! Your files will be kept in "${title}". You can go back to TeleMoon now.`, new Api.ReplyKeyboardHide({}))
       .catch((e) => console.warn("[link] reply:", e.message)); // it is connected either way

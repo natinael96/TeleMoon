@@ -7,7 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
 import express from "express";
-import telegram from "telegram";
+import telegram from "teleproto";
 import bigInt from "big-integer";
 import { api } from "../src/routes.js";
 import { applyAccountTier, cfg } from "../src/config.js";
@@ -32,11 +32,12 @@ console.log("Running TeleMoon small-part upload pipeline tests...");
     const l = applyAccountTier({ premium });
     return [l.chunkBytes / MB, l.partMaxBytes / MB];
   };
-  assert.deepEqual(limits(false), [1536, 1900]);
-  assert.deepEqual(limits(true), [3900, 3900]);
-  assert.deepEqual(limits(false, "3900", String(3900 * MB)), [1900, 1900], "a normal account never exceeds 2 GB");
+  assert.deepEqual(limits(false), [1536, 1536]);
+  assert.deepEqual(limits(true), [1536, 1536]);
+  assert.deepEqual(limits(false, "3900", String(3900 * MB)), [2000, 2000], "a normal account never exceeds 2 GB");
   assert.deepEqual(limits(true, "3900"), [3900, 3900]);
-  assert.deepEqual(limits(true, "1536"), [1536, 3900], "an explicit CHUNK_MB is kept");
+  assert.deepEqual(limits(true, "1000"), [1000, 1536], "an explicit CHUNK_MB is kept");
+  assert.deepEqual(limits(false, "2000"), [2000, 2000], "CHUNK_MB alone is enough to use all of 2 GB");
   for (const [k, v] of [["CHUNK_MB", saved.chunk], ["PART_MAX_BYTES", saved.part]]) {
     if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
@@ -93,7 +94,7 @@ try {
       return { id };
     },
     getMessages: async (_p, { ids }) => ids.map((id) => (messages.has(id) ? { id, media: { id } } : null)),
-    iterDownload: async function* ({ file, offset }) { yield messages.get(file.id).subarray(Number(offset)); },
+    iterDownload: async function* (file, { offset }) { yield messages.get(file.id).subarray(Number(offset)); },
     deleteMessages: async (_p, ids) => { deleted.push(...ids); },
   };
 
@@ -309,7 +310,8 @@ try {
     T["X-Drop-Ticket"] = r.data.ticket;
   }
   const dd = await req("POST", `/drop/${dropCode}/uploads/${d.id}/complete`, {}, T);
-  assert.equal(dd.data.node.parent_id, folder.id);
+  assert.deepEqual(Object.keys(dd.data.node).sort(), ["id", "name", "size"], "strangers learn nothing else");
+  assert.equal((await Node.findOne({ id: dd.data.node.id }).lean()).parent_id, folder.id);
   assert.equal((await req("GET", `/drop/${dropCode}/uploads/${d.id}`, null, T)).data.status, "completed");
   assert.equal((await req("GET", `/drop/${dropCode}/uploads/${u8.id}`, null, T)).status, 404);
 

@@ -3,23 +3,16 @@
  * folder above it allows. Items made by a guest belong to the folder's owner, so the owner's id is what the
  * file functions in db.js work with: check here first, then pass them `ownerId`.
  */
-import { Grant, Node, User, children, createFolderNode, getNode, now, subtreeIds, uid } from "./db.js";
+import { Grant, Node, User, children, createFolderNode, getNode, now, subtreeIds, uid, withAncestors } from "./db.js";
 
 const RANK = { viewer: 1, editor: 2, owner: 3 };
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
 /** The item and the folders above it, nearest first. A video's playable parts count as the video itself. */
 async function lineage(node) {
-  const chain = [];
-  const seen = new Set();
-  let cur = node.hidden && node.source_file_id ? await getNode(node.source_file_id) : node;
-  while (cur && !seen.has(cur.id)) {
-    if (cur.id === "root" || cur.owner_id !== node.owner_id || cur.deleted_at) break;
-    seen.add(cur.id);
-    chain.push(cur);
-    cur = cur.parent_id ? await getNode(cur.parent_id) : null;
-  }
-  return chain;
+  const all = await withAncestors(node.hidden && node.source_file_id ? node.source_file_id : node.id);
+  const end = all.findIndex((n) => n.id === "root" || n.owner_id !== node.owner_id || n.deleted_at);
+  return end < 0 ? all : all.slice(0, end);
 }
 
 /** → { node, role, ownerId, trail }. `trail` starts at the topmost shared item: names above it stay private. */

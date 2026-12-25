@@ -1,19 +1,40 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, uploadFile, token } from "./api.js";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { api, uploadFile } from "./api.js";
 import { uploadLabel } from "./upload.js";
 import VideoSegments from "./VideoSegments.jsx";
 import { useTheme } from "./theme.js";
-import FolderShareModal from "./FolderShareModal.jsx";
-import ShareModal from "./ShareModal.jsx";
-import AccountModal from "./AccountModal.jsx";
-import ApiKeysModal from "./ApiKeysModal.jsx";
-import HostCheckModal from "./HostCheckModal.jsx";
 import ContextMenu from "./ContextMenu.jsx";
 import {
   Crescent, MoonProgress, iconFor, UploadIcon, PlusIcon, SearchIcon,
   DownloadIcon, TrashIcon, EditIcon, XIcon, ChevR, ShareIcon,
   RestoreIcon, MoveIcon, LayersIcon, SunIcon, MoonIcon, SendIcon, KeyIcon, ServerIcon,
 } from "./icons.jsx";
+
+// Loaded when first opened, so the drive itself starts sooner.
+const FolderShareModal = lazy(() => import("./FolderShareModal.jsx"));
+const ShareModal = lazy(() => import("./ShareModal.jsx"));
+const AccountModal = lazy(() => import("./AccountModal.jsx"));
+const ApiKeysModal = lazy(() => import("./ApiKeysModal.jsx"));
+const HostCheckModal = lazy(() => import("./HostCheckModal.jsx"));
+
+const UPLOADS_AT_ONCE = 3;
+
+/** Runs at most `max` tasks side by side, in the order they came. */
+function pool(max, onIdle) {
+  const waiting = [];
+  let running = 0;
+  const next = () => {
+    while (running < max && waiting.length) {
+      running++;
+      waiting.shift()().finally(() => {
+        running--;
+        if (!running && !waiting.length) onIdle();
+        next();
+      });
+    }
+  };
+  return (task) => { waiting.push(task); next(); };
+}
 
 const fmtBytes = (n) => {
   if (n === 0) return "0 B";
@@ -177,7 +198,6 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
   const [dragOver, setDragOver] = useState(false);
   const fileInput = useRef(null);
   const folderInput = useRef(null);
-  const queue = useRef(Promise.resolve());
   const cwd = stack[stack.length - 1];
   const place = ["shared", "trash"].includes(stack[0].id) ? stack[0].id : "root";
   const listing = cwd.id === place && place !== "root"; // the list of shared things or the trash, not a real folder
@@ -185,11 +205,16 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
   const mine = place === "root";
   const canEdit = !listing && access.role !== "viewer";
 
-  const refresh = useCallback(async () => {
-    setLoading(true); setError("");
+  const asked = useRef(0); // only the newest answer counts: an older one may arrive later
+  const refresh = useCallback(async ({ quiet = false } = {}) => {
+    const mineIs = ++asked.current;
+    const current = () => mineIs === asked.current;
+    if (!quiet) setLoading(true);
+    setError("");
     try {
       if (q.trim()) {
         const { results } = await api.search(q.trim());
+        if (!current()) return;
         setItems(results); setSearching(true);
       } else {
         let rows;
@@ -201,34 +226,60 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
           rows = d.children;
           rights = { role: d.role || "owner", sharedRoot: d.sharedRoot };
         }
+        if (!current()) return;
         setItems(rows); setAccess(rights); setSearching(false);
       }
-    } catch (e) { setError(e.message); }
-    finally { setLoading(false); }
+    } catch (e) { if (current()) setError(e.message); }
+    finally { if (current()) setLoading(false); }
   }, [cwd.id, q]);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  // While typing, wait for a pause instead of searching for every letter.
+  useEffect(() => {
+    if (!q.trim()) { refresh(); return; }
+    const t = setTimeout(refresh, 250);
+    return () => clearTimeout(t);
+  }, [refresh, q]);
+
+  // Many changes in a row (a folder being uploaded) become one reload.
+  const latestRefresh = useRef(refresh);
+  latestRefresh.current = refresh;
+  const refreshTimer = useRef(null);
+  const refreshSoon = useCallback(() => {
+    refreshTimer.current ||= setTimeout(() => {
+      refreshTimer.current = null;
+      latestRefresh.current({ quiet: true });
+    }, 600);
+  }, []);
+  useEffect(() => () => { clearTimeout(refreshTimer.current); refreshTimer.current = null; }, []);
+
   useEffect(() => {
     api.status().then(setStatus).catch(() => {});
-    const t = setInterval(() => api.status().then(setStatus).catch(() => {}), 30000);
+    const t = setInterval(() => { if (!document.hidden) api.status().then(setStatus).catch(() => {}); }, 30000);
     return () => clearInterval(t);
   }, []);
 
-  // Real-time server-sent events for Telegram posts and drive updates
+  // Live updates. A ticket works once, so every reconnect asks for a new one.
   useEffect(() => {
-    const tkn = token.get();
-    if (!tkn) return;
-    let es;
-    try {
-      es = new EventSource(`/api/sync/events?t=${encodeURIComponent(tkn)}`);
-      es.addEventListener("change", () => {
-        refresh();
-      });
-    } catch (_) {}
-    return () => {
-      es?.close();
+    let es, timer, stopped = false, wait = 2000;
+    const connect = async () => {
+      try {
+        const { ticket } = await api.eventTicket();
+        if (stopped) return;
+        es = new EventSource(`/api/sync/events?ticket=${encodeURIComponent(ticket)}`);
+        es.onopen = () => { wait = 2000; };
+        es.addEventListener("change", refreshSoon);
+        es.onerror = () => { es.close(); retry(); };
+      } catch (_) { retry(); }
     };
-  }, [refresh]);
+    const retry = () => {
+      if (stopped) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => { refreshSoon(); connect(); }, wait);
+      wait = Math.min(wait * 2, 60000);
+    };
+    connect();
+    return () => { stopped = true; clearTimeout(timer); es?.close(); };
+  }, [refreshSoon]);
 
   async function open(node) {
     if (cwd.id === "trash" && !searching) return;
@@ -241,34 +292,32 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
     } else { setSegment(null); setPreview(node); }
   }
 
-  const folderCache = useRef({});
+  const folderCache = useRef(new Map()); // "parent/name" -> promise of the folder's id
+  const addTask = useRef(null);
+  addTask.current ||= pool(UPLOADS_AT_ONCE, () => folderCache.current.clear());
+
+  /** The id of a folder below `parentId`, made when missing. Uploads side by side share one lookup. */
+  function folderFor(parentId, names) {
+    return names.reduce((above, name) => above.then((id) => {
+      const key = `${id}/${name}`;
+      if (!folderCache.current.has(key)) {
+        const found = api.children(id)
+          .then((r) => r.children.find((c) => c.type === "folder" && c.name === name) || api.mkdir(id, name))
+          .then((f) => f.id);
+        found.catch(() => folderCache.current.delete(key));
+        folderCache.current.set(key, found);
+      }
+      return folderCache.current.get(key);
+    }), Promise.resolve(parentId));
+  }
+  const namesIn = (path) => path.replace(/\\/g, "/").split("/").filter(Boolean);
 
   function enqueue(items, emptyFolders = []) {
     if (!canEdit) return setToastMessage("You can only look here. Open a folder of your own to upload.");
     const parentId = cwd.id;
-    
-    // Process empty folders first
-    if (emptyFolders.length > 0) {
-      queue.current = queue.current.then(async () => {
-        for (let relativePath of emptyFolders) {
-          relativePath = relativePath.replace(/\\/g, '/');
-          const parts = relativePath.split('/').filter(Boolean);
-          let currentId = parentId;
-          for (const part of parts) {
-            const cacheKey = `${currentId}/${part}`;
-            if (folderCache.current[cacheKey]) {
-              currentId = folderCache.current[cacheKey];
-            } else {
-              const res = await api.children(currentId);
-              let found = res.children.find(c => c.type === 'folder' && c.name === part);
-              if (!found) found = await api.mkdir(currentId, part);
-              folderCache.current[cacheKey] = found.id;
-              currentId = found.id;
-            }
-          }
-        }
-        refresh();
-      });
+
+    for (const path of emptyFolders) {
+      addTask.current(() => folderFor(parentId, namesIn(path)).then(refreshSoon, (e) => setToastMessage(e.message)));
     }
 
     for (const item of items) {
@@ -276,37 +325,18 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
       const key = `${Date.now()}_${file.name}_${Math.random()}`;
       const handle = {};
       setUploads((u) => [...u, { key, name: file.name, pct: 0, status: "queued", handle }]);
-      queue.current = queue.current.then(async () => {
+      addTask.current(async () => {
         if (handle.cancelled) return;
         setUploads((u) => u.map((x) => (x.key === key ? { ...x, status: "up" } : x)));
         try {
-          let targetFolderId = parentId;
-          let relativePath = item.path || file.webkitRelativePath;
-          if (relativePath) {
-            relativePath = relativePath.replace(/\\/g, '/');
-            const parts = relativePath.split('/').filter(Boolean);
-            parts.pop(); // remove the filename itself
-            let currentId = parentId;
-            for (const part of parts) {
-              const cacheKey = `${currentId}/${part}`;
-              if (folderCache.current[cacheKey]) {
-                currentId = folderCache.current[cacheKey];
-              } else {
-                const res = await api.children(currentId);
-                let found = res.children.find(c => c.type === 'folder' && c.name === part);
-                if (!found) found = await api.mkdir(currentId, part);
-                folderCache.current[cacheKey] = found.id;
-                currentId = found.id;
-              }
-            }
-            targetFolderId = currentId;
-          }
-          await uploadFile(file, targetFolderId, (p) => {
+          const folders = namesIn(item.path || file.webkitRelativePath || "").slice(0, -1); // without the file itself
+          const target = await folderFor(parentId, folders);
+          await uploadFile(file, target, (p) => {
             setUploads((u) => u.map((x) => x.key === key
               ? { ...x, ...p, pct: p.total ? (100 * p.loaded) / p.total : 100 } : x));
           }, handle);
           setUploads((u) => u.map((x) => (x.key === key ? { ...x, pct: 100, status: "done" } : x)));
-          refresh();
+          refreshSoon();
           setTimeout(() => setUploads((u) => u.filter((x) => x.key !== key)), 5000);
         } catch (e) {
           setUploads((u) => u.map((x) => x.key === key
@@ -353,23 +383,9 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
     e?.stopPropagation?.();
     if (!node || downloadingId) return;
     setDownloadingId(node.id);
-    const isFolder = node.type === "folder";
-    const filename = isFolder ? `${node.name}.zip` : node.name;
-    const url = isFolder ? api.folderZipUrl(node.id) : api.fileUrl(node.id, true);
-
     try {
-      setToastMessage(`Downloading "${filename}"…`);
-      const blob = await api.downloadBlob(url);
-      const blobUrl = window.URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.style.display = "none";
-      link.href = blobUrl;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setTimeout(() => window.URL.revokeObjectURL(blobUrl), 15000);
-      setToastMessage(`✓ Finished downloading "${filename}"`);
+      await api.download(() => (node.type === "folder" ? api.folderZipUrl(node.id) : api.fileUrl(node.id, true)));
+      setToastMessage(`Downloading “${node.name}”. Your browser shows the progress.`);
     } catch (err) {
       setToastMessage(`Download failed: ${err.message}`);
     } finally {
@@ -662,6 +678,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
         </aside>
       )}
 
+      <Suspense fallback={null}>
       {modal && modal.type === "api-keys" ? (
         <ApiKeysModal onClose={() => setModal(null)} />
       ) : modal && modal.type === "host-check" ? (
@@ -703,6 +720,7 @@ export default function Drive({ user, onLogout, onStorage, onOpenDrop }) {
           }}
         />
       ) : null}
+      </Suspense>
 
       {preview && (
         <div className="modal" onClick={() => setPreview(null)}>

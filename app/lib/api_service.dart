@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'chunked_upload.dart';
+import 'secret_store.dart';
 import 'sync/sync_api.dart' show hashFile;
 
 class ApiException implements Exception {
@@ -41,8 +42,8 @@ class ApiService {
 
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
-    _token = prefs.getString('auth_token');
-    
+    _token = await SecretStore.readSession();
+
     final savedUserStr = prefs.getString('auth_user');
     if (savedUserStr != null) {
       try {
@@ -94,8 +95,7 @@ class ApiService {
 
   Future<void> setToken(String token) async {
     _token = token;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('auth_token', token);
+    await SecretStore.saveSession(token);
   }
 
   Future<void> setUser(Map<String, dynamic>? user) async {
@@ -111,9 +111,8 @@ class ApiService {
   Future<void> clearToken() async {
     _token = null;
     _user = null;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('auth_token');
-    await prefs.remove('auth_user');
+    await SecretStore.deleteSession();
+    await (await SharedPreferences.getInstance()).remove('auth_user');
   }
 
   /// Ends the session when [res] says the server refuses it (expired, or signed out everywhere).

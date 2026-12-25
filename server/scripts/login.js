@@ -4,8 +4,8 @@
 // and leave TG_BOT_TOKEN empty.
 import "dotenv/config";
 import readline from "node:readline/promises";
-import telegram from "telegram";
-import sessionsMod from "telegram/sessions/index.js";
+import telegram from "teleproto";
+import sessionsMod from "teleproto/sessions";
 
 const { TelegramClient } = telegram;
 const { StringSession } = sessionsMod;

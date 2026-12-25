@@ -11,8 +11,8 @@ import 'sync/sync_api.dart' show hashFile;
 import 'tray.dart';
 
 /// Where new versions are published (see .github/workflows/release-app.yml).
-const releasesPage = 'https://github.com/eyuelkebede20/TeleMoon/releases';
-const _latest = 'https://api.github.com/repos/eyuelkebede20/TeleMoon/releases/latest';
+const releasesPage = 'https://github.com/natinael96/TeleMoon/releases';
+const _latest = 'https://api.github.com/repos/natinael96/TeleMoon/releases/latest';
 
 class AppUpdate {
   final String version;

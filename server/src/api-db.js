@@ -253,7 +253,13 @@ export async function revokeApiKey(id, userId) {
   const existing = await ApiKey.findOne({ id, user_id: userId }).lean();
   if (!existing) return null;
   if (!existing.revoked_at) {
-    await ApiKey.updateOne({ id, user_id: userId }, { $set: { revoked_at: now() } });
+    const t = now();
+    await ApiKey.updateOne({ id, user_id: userId }, { $set: { revoked_at: t } });
+    // Tickets the key handed out die with it. The cleanup job then removes what they had sent.
+    await UploadSession.updateMany(
+      { api_key_id: id, status: { $in: ["active", "failed"] } },
+      { $set: { ticket_expires_at: t, expires_at: t } }
+    );
   }
   return formatApiKey(await ApiKey.findOne({ id }).lean());
 }
@@ -462,7 +468,7 @@ export async function enqueueVideoJob({
         updated_at: t,
       },
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   ).lean();
   return doc;
 }
@@ -513,7 +519,7 @@ export async function claimNextVideoJob(workerId, leaseMs = 10 * 60 * 1000) {
       },
       $inc: { attempts: 1 },
     },
-    { sort: { created_at: 1 }, new: true }
+    { sort: { created_at: 1 }, returnDocument: "after" }
   ).lean();
 }
 

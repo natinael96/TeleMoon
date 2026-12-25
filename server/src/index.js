@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import compression from "compression";
 import mongoose from "mongoose";
 import { cfg } from "./config.js";
 import { connectDB, pinLegacyChunks } from "./db.js";
@@ -12,8 +13,10 @@ import { initTelegram, tg } from "./telegram.js";
 import { startBackgroundJobs } from "./jobs.js";
 import { resumeImports } from "./channel-import.js";
 import { learnPublicUrl } from "./keepalive.js";
+import { securityHeaders } from "./security-headers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const dist = path.resolve(__dirname, "../../web/dist");
 
 function spawnWorkerProcess() {
   if (cfg.disableWorkerSpawn) return null;
@@ -34,15 +37,10 @@ function spawnWorkerProcess() {
 
   start();
 
-  const stop = () => {
+  return () => {
     shuttingDown = true;
-    if (child && !child.killed) {
-      child.kill("SIGTERM");
-    }
+    child?.kill("SIGTERM");
   };
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
-  return stop;
 }
 
 (async () => {
@@ -54,6 +52,15 @@ function spawnWorkerProcess() {
   }
 
   const app = express();
+  app.disable("x-powered-by");
+  app.set("query parser", "simple"); // ?a[$ne]=1 stays text
+  app.use(securityHeaders(dist));
+  // Text only. Files are streamed as they are, and live updates must not wait in a buffer.
+  app.use(compression({
+    filter: (_req, res) =>
+      !res.getHeader("Content-Disposition") && !/event-stream/.test(String(res.getHeader("Content-Type"))) &&
+      compression.filter(_req, res),
+  }));
   app.use(express.json({ limit: "2mb" })); // metadata only; parts are raw streams
 
   // Auto-learn public URL for self-ping keep-alive (only when PUBLIC_URL not explicitly pinned)
@@ -97,19 +104,19 @@ function spawnWorkerProcess() {
   app.use("/s", shortLinks);
 
   // Serve the built web app when web/dist exists (single-service deploy).
-  const dist = path.resolve(__dirname, "../../web/dist");
   if (fs.existsSync(dist)) {
-    app.use(express.static(dist));
-    app.get("*", (req, res, next) => {
+    app.use("/assets", express.static(path.join(dist, "assets"), { immutable: true, maxAge: "1y", fallthrough: false })); // names change with content
+    app.use(express.static(dist, { setHeaders: (res) => res.set("Cache-Control", "no-cache") }));
+    app.get("/{*path}", (req, res, next) => {
       if (req.path.startsWith("/api")) return next();
-      res.sendFile(path.join(dist, "index.html"));
+      res.set("Cache-Control", "no-cache").sendFile(path.join(dist, "index.html"));
     });
   }
 
   app.use((err, _req, res, _next) => {
-    console.error("[server error]", err);
+    if (!(err?.status < 500)) console.error("[server error]", err);
     if (res.headersSent) return;
-    res.status(err?.status || 500).json({ error: err?.message || "Internal server error" });
+    res.status(err?.status || 500).json({ error: err?.status ? err.message : "Internal server error" });
   });
 
   const server = app.listen(cfg.port, () =>
@@ -119,7 +126,20 @@ function spawnWorkerProcess() {
   server.requestTimeout = 30 * 60 * 1000;
 
   startBackgroundJobs();
-  spawnWorkerProcess();
+  const stopWorker = spawnWorkerProcess();
+
+  // Finish what is being answered, then leave. Live updates never finish by themselves, hence the limit.
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    stopWorker?.();
+    server.close(() => process.exit(0));
+    server.closeIdleConnections();
+    setTimeout(() => process.exit(0), 8000).unref();
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
 
   initTelegram().then(resumeImports).catch((e) => {
     tg.error = e.message;

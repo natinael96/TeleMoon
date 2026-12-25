@@ -56,14 +56,14 @@ export async function resetMessage(payload, tgUid) {
 
 /** Returns the updated user. */
 export async function finishReset({ secret, code, password }) {
-  if (typeof password !== "string" || password.length < 6) throw fail(400, "Password must be at least 6 characters");
+  if (typeof password !== "string" || password.length < 8) throw fail(400, "Password must be at least 8 characters");
   const wrong = () => fail(400, "That code is wrong or has expired");
   if (typeof secret !== "string" || !secret) throw wrong();
   // Counted before looking at the code, so many guesses at once cannot slip past the limit.
   const row = await PasswordReset.findOneAndUpdate(
     { secret_hash: hash(secret), expires_at: { $gt: new Date() }, tries: { $lt: MAX_TRIES } },
     { $inc: { tries: 1 } },
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
   if (!row) throw wrong();
   const given = Buffer.from(hash(String(code || "").replace(/\D/g, "")));
@@ -74,7 +74,7 @@ export async function finishReset({ secret, code, password }) {
   const user = await User.findOneAndUpdate(
     { id: row.user_id },
     { $set: { pass_hash: await bcrypt.hash(password, 10) }, $inc: { token_version: 1 } }, // signs out everywhere
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
   if (!user) throw wrong();
   await PasswordReset.deleteMany({ user_id: user.id });

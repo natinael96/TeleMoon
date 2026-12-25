@@ -7,7 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
 import express from "express";
-import telegram from "telegram";
+import telegram from "teleproto";
 import bigInt from "big-integer";
 
 const execFileAsync = promisify(execFile);
@@ -88,7 +88,7 @@ tg.client = {
       msgFiles.delete(id);
     }
   },
-  iterDownload: async function* ({ file, offset, requestSize }) {
+  iterDownload: async function* (file, { offset, requestSize }) {
     const m = msgFiles.get(file.mockId);
     if (!m) return;
     const start = Number(offset.toString());

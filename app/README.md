@@ -25,7 +25,7 @@ flutter test integration_test/device_test.dart --dart-define=TELEMOON_TEST_API=h
 
 ## Releases and updates
 
-Every push to `main` that changes `app/` builds a new version and publishes it at <https://github.com/eyuelkebede20/TeleMoon/releases>. Installed release builds look there at start, when reopened, and every 3 hours while open, and show "Update now". **Check for updates** in the account menu asks right away.
+Every push to `main` that changes `app/` builds a new version and publishes it at <https://github.com/natinael96/TeleMoon/releases>. Installed release builds look there at start, when reopened, and every 3 hours while open, and show "Update now". **Check for updates** in the account menu asks right away.
 
 - **Windows:** the app downloads the new version, closes, replaces its files and opens again. It must be in a folder you may write to.
 - **Android:** the app downloads the APK and Android asks to install it. The first time it also asks to allow installs from TeleMoon.
@@ -43,9 +43,9 @@ To make the key once and hand it to GitHub (in Git Bash, from a folder outside t
 
 ```bash
 keytool -genkeypair -v -keystore telemoon.keystore -alias telemoon -keyalg RSA -keysize 4096 -validity 10000
-base64 -w0 telemoon.keystore | gh secret set ANDROID_KEYSTORE_BASE64 -R eyuelkebede20/TeleMoon
-gh secret set ANDROID_KEYSTORE_PASSWORD -R eyuelkebede20/TeleMoon     # asks for the password
-gh secret set ANDROID_KEY_ALIAS -R eyuelkebede20/TeleMoon --body telemoon
+base64 -w0 telemoon.keystore | gh secret set ANDROID_KEYSTORE_BASE64 -R natinael96/TeleMoon
+gh secret set ANDROID_KEYSTORE_PASSWORD -R natinael96/TeleMoon     # asks for the password
+gh secret set ANDROID_KEY_ALIAS -R natinael96/TeleMoon --body telemoon
 ```
 
 Then copy `telemoon.keystore` and its password to two safe places.

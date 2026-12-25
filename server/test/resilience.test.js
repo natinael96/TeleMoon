@@ -6,7 +6,7 @@ import fsp from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import express from "express";
-import telegram from "telegram";
+import telegram from "teleproto";
 import bigInt from "big-integer";
 import { api } from "../src/routes.js";
 import { cfg } from "../src/config.js";

@@ -111,28 +111,21 @@ export const api = {
     if (!res.ok) throw new Error(data.error || "Incorrect password or PIN");
     return data;
   },
-  fileUrl: (id, dl = false) =>
-    `/api/files/${id}/content?t=${encodeURIComponent(_mediaToken || token.get())}${dl ? "&dl=1" : ""}`,
-  folderZipUrl: (id) =>
-    `/api/folders/${id}/download?t=${encodeURIComponent(_mediaToken || token.get())}`,
-  downloadBlob: async (url) => {
-    const res = await fetch(url, {
-      headers: {
-        Authorization: "Bearer " + token.get(),
-      },
-    });
-    if (!res.ok) {
-      let msg = "Download failed";
-      try {
-        const data = await res.json();
-        msg = data.error || msg;
-      } catch (_) {
-        msg = `${res.status} ${res.statusText}`;
-      }
-      throw new Error(msg);
-    }
-    return await res.blob();
+  // Addresses carry the 15-minute media token only, never the session: they end up in logs and history.
+  fileUrl: (id, dl = false) => `/api/files/${id}/content?t=${encodeURIComponent(_mediaToken)}${dl ? "&dl=1" : ""}`,
+  folderZipUrl: (id) => `/api/folders/${id}/download?t=${encodeURIComponent(_mediaToken)}`,
+  /** Hands the download to the browser, which writes it to disk as it arrives. Any size works. */
+  download: async (urlOf) => {
+    await refreshMediaToken();
+    const url = urlOf();
+    const res = await fetch(url, { method: "HEAD" }); // so that a refusal shows here, not as a broken file
+    if (!res.ok) throw new Error(res.status === 503 ? "Telegram storage is offline" : `${res.status} ${res.statusText}`);
+    const link = Object.assign(document.createElement("a"), { href: url, download: "" });
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   },
+  eventTicket: () => j("POST", "/api/sync/events/ticket"),
 };
 
 /** Upload into a folder. handle.cancelled + handle.xhr.abort() cancels and cleans up. */
